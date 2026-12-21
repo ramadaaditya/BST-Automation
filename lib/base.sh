@@ -60,6 +60,12 @@ clean_path() {
   printf '%s' "$s"
 }
 
+# Local folder of Magisk module .zip files used to auto-install a missing module
+# (cases 1-3). One folder, one .zip per module; matched by module id/name from
+# module.prop or by filename. Env override: MODULE_DIR=/path/to/modules.
+MODULE_DIR="$(clean_path "${MODULE_DIR:-$BST_AUTOMATION/modules}")"
+export MODULE_DIR
+
 # --- numeric knobs ------------------------------------------------------------
 # _num_warn speaks up only when the caller names the knob, so an ordinary default is quiet
 # while a value someone actually supplied gets told it was rejected.

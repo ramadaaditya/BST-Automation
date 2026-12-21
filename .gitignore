@@ -78,3 +78,12 @@ bst-tools.sh
 # node_modules for the frida script bundler (lib/js). The compiled bundle IS committed,
 # so running the suite needs no node — only rebuilding the script does.
 lib/ios/js/node_modules/
+
+# Screen recordings (RASP demo videos). Customer app UI/behaviour — never commit.
+recordings/
+bst-recordings/
+
+# Local Magisk module .zip store used by cases 1-3 auto-install. Third-party binaries:
+# machine-local, never committed.
+modules/
+bst-modules/

@@ -22,7 +22,12 @@ GBOX_PKG="${GBOX_PKG:-com.gbox.android}"                       # label: "GBox"
 gate() {
   local ans
   read -rp "$1 (Y/n): " ans
-  case "$ans" in n|N) echo "   stopped by user."; exit 0;; esac
+  case "$ans" in
+    n|N)
+      echo "   stopped by user."
+      evidence_note "stopped by user at: $1"
+      exit 0 ;;
+  esac
 }
 
 open_app() { echo "   opening $1 ..."; wake; launch "$1"; nap 2; }
@@ -33,12 +38,15 @@ PKG="${TARGET_PKG:-}"
 if [ -z "$PKG" ]; then read -rp "1) target app package id to clone: " PKG; fi
 [ -n "$PKG" ] || { echo "package id required" >&2; exit 1; }
 echo "1) cloning target: $PKG"
+evidence_start "Case 6 — Virtual Environment (clone target app)" "$PKG"
+evidence_note "target to clone: $PKG"
 
 # ===== Super Clone ============================================================
 echo
 echo "== Super Clone =="
 echo "2) opening Super Clone ($SUPERCLONE_PKG)"
 open_app "$SUPERCLONE_PKG"
+evidence_checkpoint super_clone_open "Super Clone opened: $SUPERCLONE_PKG"
 gate "3) Waiting for you to close every ads shown"
 echo "4) In Super Clone, tap the + button (bottom-right) and select: $PKG"
 gate "   Have you selected the target app"
@@ -46,21 +54,26 @@ echo "5) tapping the Start button ..."
 ui_tap_fresh textequals=Start || ui_tap_fresh textcontains=Start \
   || echo "   (Start button not found automatically — tap it manually)"
 gate "   Is it finished yet"
+evidence_checkpoint super_clone_cloned "Super Clone stage finished for $PKG"
 
 # ===== Parallel Space =========================================================
 echo
 echo "== Parallel Space =="
 echo "6) opening Parallel Space ($PARALLEL_PKG)"
 open_app "$PARALLEL_PKG"
+evidence_checkpoint parallel_space_open "Parallel Space opened: $PARALLEL_PKG"
 gate "   Waiting for you to close every ads shown"
 gate "7) Is the app already cloned"
 gate "8) Is it finished yet"
+evidence_checkpoint parallel_space_cloned "Parallel Space stage finished for $PKG"
 
 # ===== GBox ===================================================================
 echo
 echo "== GBox =="
 echo "9) opening GBox ($GBOX_PKG) — do the rest manually"
 open_app "$GBOX_PKG"
+evidence_checkpoint gbox_open "GBox opened: $GBOX_PKG"
+evidence_finalize completed "virtual environment flow finished (Super Clone / Parallel Space / GBox, package $PKG)"
 
 # The target is cloned INTO the virtual environments here, so the thing worth reopening
 # is GBox (where the clone lives), not the original package.

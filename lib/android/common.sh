@@ -13,7 +13,7 @@
 #                Even at 0 each settle is still floored to NAP_MIN so the UI never
 #                gets a tap/dump with no settle at all. Default 1.
 #   NAP_MIN      the floor every settle is clamped to. Default 0.3s.
-#   NAP_SHORT NAP_MED NAP_NAV NAP_SCROLL NAP_LSPOSED  the per-action settle lengths.
+#   NAP_SHORT NAP_MED NAP_NAV NAP_SCROLL  the per-action settle lengths.
 #   NAP_MAX      optional cap per settle. Empty (default) = no cap. Do NOT set it for
 #                cases 1-3: a too-short settle makes the next dump read the old screen.
 #   OPEN_SETTLE  seconds of boot_id stability to watch for when opening Magisk (the
@@ -34,9 +34,9 @@ LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # .../lib/android (its pyt
 # Magisk module titles as shown on the Modules screen (override per device/version).
 MOD_LSPOSED="${MOD_LSPOSED:-Zygisk - LSPosed}"
 MOD_ZNEXT="${MOD_ZNEXT:-Zygisk Next}"
+MODULE_INSTALLED=0
 
 # --- tunable delays (seconds) — DELAY_SCALE, NAP_*, TAP_RETRIES and nap() live in base.sh
-NAP_LSPOSED="$(num_or "${NAP_LSPOSED:-3}" 3 NAP_LSPOSED)"          # LSPosed manager opening
 MAGISK_WATCH_ALWAYS="$(int_or "${MAGISK_WATCH_ALWAYS:-0}" 0 MAGISK_WATCH_ALWAYS)"  # 1 = settle watch on EVERY open
 MAGISK_WATCH_ARMED=0                     # runtime: set by reboot_wait, cleared after a clean open
 # Integer knobs: validate before clamping. `[ abc -lt 2 ]` fails rather than compares, and
@@ -215,7 +215,7 @@ ui_dump() {
   _ui_xml_ok
 }
 
-trap 'u2_stop; rm -f "$UI_XML"' EXIT      # stop the driver + remove the temp on exit
+trap '_bst_cleanup $?' EXIT
 ui_find() { python3 "$LIB/py/uifind.py" "$UI_XML" "$@"; }            # echoes per --print; rc1 if none
 ui_checked() { ui_find --print checked "$@" 2>/dev/null || true; } # "true"/"false"/"" (not found)
 
@@ -362,14 +362,110 @@ do_reboot() {   # honour REBOOT=1 (unattended) or prompt
   case "$ans" in y|Y) reboot_wait;; *) echo "  reboot skipped — state may not be applied" >&2;; esac
 }
 
+# --- Magisk detection ---------------------------------------------------------
+# Magisk variants ship under different manager package names, and forks rename them
+# between versions (Kitsune Mask: io.github.huskydg.magisk -> io.github.x0eg0.magisk).
+# Detect the installed manager before any Magisk UI step, and let MAGISK_PKG override
+# the result (needed when the manager app has been hidden/repackaged).
+MAGISK_PKG="${MAGISK_PKG:-}"
+MAGISK_VARIANT="${MAGISK_VARIANT:-}"
+MAGISK_VERSION_NAME="${MAGISK_VERSION_NAME:-}"
+MAGISK_VERSION_CODE="${MAGISK_VERSION_CODE:-}"
+MAGISK_VERSION_STR="${MAGISK_VERSION_STR:-}"     # `magisk -v` (e.g. 46f5f839-kitsune:MAGISK:R)
+MAGISK_VERSION_BIN="${MAGISK_VERSION_BIN:-}"     # `magisk -V` (version code, e.g. 30700)
+MAGISK_DETECTED="${MAGISK_DETECTED:-0}"
+
+_magisk_pkg_installed() {
+  [ -n "$(adbx shell pm path --user current "$1" 2>/dev/null | tr -d '\r')" ]
+}
+
+_magisk_pkg_version() {   # echo "versionCode|versionName" for a manager package
+  adbx shell dumpsys package "$1" 2>/dev/null | tr -d '\r' | awk -F= '
+    /^[[:space:]]*versionCode=/ { split($2, a, " "); code = a[1] }
+    /^[[:space:]]*versionName=/ { name = $2; sub(/[[:space:]]+$/, "", name) }
+    END { printf "%s|%s", code, name }'
+}
+
+magisk_detect() {
+  [ "$MAGISK_DETECTED" = 1 ] && return 0
+  MAGISK_DETECTED=1
+  local pkg="$MAGISK_PKG" p out up info
+
+  if [ -z "$pkg" ]; then
+    for p in com.topjohnwu.magisk io.github.vvb2060.magisk \
+             io.github.huskydg.magisk io.github.x0eg0.magisk; do
+      if _magisk_pkg_installed "$p"; then pkg="$p"; break; fi
+    done
+  fi
+  if [ -z "$pkg" ]; then
+    # Fallback for forks with a renamed package: any installed package id holding
+    # "magisk" (this is how Kitsune v30+ was found). Hidden/repackaged apps have a
+    # random id and will need MAGISK_PKG.
+    pkg="$(adbx shell pm list packages 2>/dev/null | tr -d '\r' \
+           | sed -n 's/^package://p' | grep -i magisk | head -n1 || true)"
+  fi
+  MAGISK_PKG="$pkg"
+
+  if [ -n "$MAGISK_PKG" ]; then
+    info="$(_magisk_pkg_version "$MAGISK_PKG" || true)"
+    MAGISK_VERSION_CODE="${info%%|*}"
+    MAGISK_VERSION_NAME="${info#*|}"
+  fi
+
+  if has_su; then
+    # Note the flag order: `magisk -v` prints the version STRING and `magisk -V` the
+    # numeric version CODE (confirmed on Kitsune v30.7: 46f5f839-kitsune:MAGISK:R / 30700).
+    out="$(su_sh 'echo "STR=$(magisk -v 2>/dev/null)"; echo "VER=$(magisk -V 2>/dev/null)"' 2>/dev/null \
+           | tr -d '\r' || true)"
+    MAGISK_VERSION_STR="$(printf '%s\n' "$out" | sed -n 's/^STR=//p' | tail -n1)"
+    MAGISK_VERSION_BIN="$(printf '%s\n' "$out" | sed -n 's/^VER=//p' | tail -n1)"
+  fi
+
+  up="$(printf '%s' "$MAGISK_VERSION_STR" | tr '[:lower:]' '[:upper:]')"
+  case "$up" in
+    *KITSUNE*|*DELTA*) MAGISK_VARIANT="Kitsune Mask" ;;
+    *ALPHA*)           MAGISK_VARIANT="Magisk Alpha" ;;
+    *MAGISK*)          MAGISK_VARIANT="Magisk" ;;
+  esac
+  if [ -z "$MAGISK_VARIANT" ]; then
+    case "$MAGISK_PKG" in
+      com.topjohnwu.magisk)                  MAGISK_VARIANT="Magisk" ;;
+      io.github.vvb2060.magisk)              MAGISK_VARIANT="Magisk Alpha" ;;
+      io.github.huskydg.magisk|io.github.x0eg0.magisk) MAGISK_VARIANT="Kitsune Mask" ;;
+      '')                                    MAGISK_VARIANT="not detected" ;;
+      *)                                     MAGISK_VARIANT="Magisk (unknown fork)" ;;
+    esac
+  fi
+  return 0
+}
+
+magisk_report() {   # human-readable summary; rc1 when nothing Magisk was found
+  magisk_detect
+  if [ -z "$MAGISK_PKG" ] && [ -z "$MAGISK_VERSION_STR" ] && [ -z "$MAGISK_VERSION_BIN" ]; then
+    echo "  magisk: not detected (no Magisk manager package and no magisk binary)"
+    return 1
+  fi
+  printf '  magisk: %s\n' "$MAGISK_VARIANT"
+  printf '    manager package: %s\n' "${MAGISK_PKG:-<not installed / hidden>}"
+  if [ -n "$MAGISK_VERSION_NAME" ] || [ -n "$MAGISK_VERSION_CODE" ]; then
+    printf '    manager version: %s (%s)\n' "${MAGISK_VERSION_NAME:-?}" "${MAGISK_VERSION_CODE:-?}"
+  fi
+  if [ -n "$MAGISK_VERSION_STR" ] || [ -n "$MAGISK_VERSION_BIN" ]; then
+    printf '    binary version:  %s (code %s)\n' "${MAGISK_VERSION_STR:-?}" "${MAGISK_VERSION_BIN:-?}"
+  fi
+  return 0
+}
+
 # --- Magisk navigation --------------------------------------------------------
 focus_now() {   # focused-window line
   adbx shell dumpsys window 2>/dev/null | tr -d '\r' | awk '/mCurrentFocus=/ && !f {print; f=1}' || true
 }
 wait_magisk_fg() {   # wait until Magisk is focused before tapping (esp. after a reboot)
+  magisk_detect
+  [ -n "$MAGISK_PKG" ] || return 1
   local n=0
   while :; do
-    case "$(focus_now)" in *com.topjohnwu.magisk*) return 0;; esac
+    case "$(focus_now)" in *"$MAGISK_PKG"*) return 0;; esac
     sleep 0.5; n=$((n+1)); [ "$n" -gt "$MAGISK_FG_TRIES" ] && return 1
   done
 }
@@ -389,11 +485,17 @@ magisk_settle_watch() {   # $1 = overall cap
 }
 open_magisk_home() {   # fresh launch -> Home, resilient to the Zygisk post-enable refresh
   local try bid0
+  magisk_detect
+  if [ -z "$MAGISK_PKG" ]; then
+    echo "  !! no Magisk manager package detected on ${DEV_NAME:-$DEV_SERIAL}." >&2
+    echo "     If the app is installed under another name, set MAGISK_PKG=<package>." >&2
+    return 1
+  fi
   for try in 1 2 3 4 5; do
     magisk_settle_watch 120                         # don't launch into a refreshing system
     bid0="$(boot_id)"
-    adbx shell am force-stop com.topjohnwu.magisk >/dev/null 2>&1; nap "$NAP_SHORT"
-    launch com.topjohnwu.magisk
+    adbx shell am force-stop "$MAGISK_PKG" >/dev/null 2>&1; nap "$NAP_SHORT"
+    launch "$MAGISK_PKG"
     wait_magisk_fg || true
     magisk_settle_watch 90                          # the refresh often hits a few seconds AFTER opening
     if [ "$SECOND_REBOOT" = 1 ] || [ "$(boot_id)" != "$bid0" ]; then
@@ -401,212 +503,590 @@ open_magisk_home() {   # fresh launch -> Home, resilient to the Zygisk post-enab
       nap_long 2; unlock; continue
     fi
     case "$(focus_now)" in
-      *com.topjohnwu.magisk*) nap "$NAP_SHORT"; MAGISK_WATCH_ARMED=0; return 0;;   # post-reboot window survived
+      *"$MAGISK_PKG"*) nap "$NAP_SHORT"; MAGISK_WATCH_ARMED=0; return 0;;   # post-reboot window survived
     esac
     echo "  (Magisk not foreground, retry $try)" >&2; nap 2
   done
   echo "  WARN: Magisk not stably foreground after retries" >&2; nap "$NAP_NAV"
+  return 1
+}
+# Try a list of labels as content-desc, then as exact text. Used only for the
+# demonstration UI, so official Magisk ("Modules") and localised builds (Kitsune in
+# Indonesian: "Modul") both work without resource-ids.
+_ui_tap_labels() {
+  local label
+  for label in "$@"; do
+    if ui_dump; then
+      ui_tap desccontains="$label" && return 0
+      ui_tap textequals="$label" && return 0
+    fi
+  done
+  return 1
 }
 open_magisk_modules() {             # Home -> Modules tab
-  open_magisk_home
-  ui_tap_when clickable=true desccontains=Modules; nap "$NAP_NAV"
-}
-open_magisk_settings() {            # -> Settings (DenyList section). The Settings gear
-  # only works from the Home tab, so navigate Home -> gear in-app; reopen the app only
-  # if Magisk isn't already foreground (e.g. right after a reboot).
-  case "$(focus_now)" in *com.topjohnwu.magisk*) : ;; *) open_magisk_home ;; esac
-  ui_tap_when res=homeFragment; nap "$NAP_SHORT"       # Home tab
-  ui_tap_when res=action_settings; nap "$NAP_MED"      # Settings gear
-  local i
-  for i in 1 2 3 4 5 6; do          # scroll until "Enforce DenyList" is on screen
-    if ui_dump && ui_find textequals="Enforce DenyList" >/dev/null 2>&1; then return 0; fi
-    swipr 0.5 0.75 0.5 0.30 350; nap "$NAP_SCROLL"
-  done
-  echo "  WARN: DenyList section not found in Settings" >&2
+  open_magisk_home || return 1
+  if _ui_tap_labels Modules Modul; then nap "$NAP_NAV"; return 0; fi
+  echo "  WARN: Modules tab not found (tried: Modules, Modul)" >&2
+  return 1
 }
 
-# --- Magisk state readers (CLI, fast; used for decisions) ---------------------
-dl_enforced() {   # "1" if Enforce DenyList ON, else "0"
-  adbx shell "su -c 'magisk --sqlite \"SELECT key,value FROM settings\"'" 2>/dev/null \
-    | tr -d '\r' | sed -n 's/^key=denylist|value=//p'
+# --- Magisk state engine (CLI/files, variant-agnostic) -----------------------
+# The manager UI differs across Magisk builds (official, Alpha, Kitsune) and locales,
+# and Kitsune's Compose UI does not expose switch state through accessibility. State is
+# therefore read and changed through Magisk's own CLI and module flags, which write the
+# same on-disk state the manager UI writes. The UI is used only for the demo tour/video.
+
+dl_enforced() {   # "1" if Enforce DenyList ON, "0" if OFF, empty if unreadable
+  su_sh 'magisk --sqlite "SELECT key,value FROM settings"' 2>/dev/null \
+    | tr -d '\r' | sed -n 's/^key=denylist|value=//p' | head -n1
 }
 dl_in_list() {    # exit 0 if pkg is in the denylist (exact package match)
-  adbx shell "su -c 'magisk --denylist ls'" 2>/dev/null | tr -d '\r' \
+  su_sh 'magisk --denylist ls' 2>/dev/null | tr -d '\r' \
     | awk -F'|' -v p="$1" '$1==p{f=1} END{exit f?0:1}'
 }
 
-# read_modules : set globals ZN, LP (ON/OFF) and MOD (ON if either). Modules screen must
-# be open. Returns non-zero when the screen could not be read at all, leaving the three
-# globals at UNKNOWN.
-#
-# This used to return 0 unconditionally, and a dump that produced nothing set ZN=OFF
-# LP=OFF MOD=OFF — identical to a genuine reading of "all modules disabled". Case 1 wants
-# exactly that state, so a failed dump made case 1 report PASS without having looked.
-# A missing snapshot and an absent row are now both distinguishable from "switch is off".
-read_modules() {
-  ZN=UNKNOWN; LP=UNKNOWN; MOD=UNKNOWN
-  local z="" l="" i read_any=0
-  # Page down the list rather than reading one screenful. A module sitting below the fold
-  # came back empty, and the old code turned empty into OFF — a real state, indistinguishable
-  # from a genuine reading. With more modules installed than fit on screen, case 1 (which
-  # wants everything OFF) therefore reported PASS without having seen the module at all.
-  # Each title is read on whichever screen it appears on; the first definite answer sticks.
-  for (( i=1; i<=8; i++ )); do
-    if ui_dump; then
-      read_any=1
-      [ -n "$z" ] || z="$(ui_checked --near-text "$MOD_ZNEXT"  res=module_indicator)"
-      [ -n "$l" ] || l="$(ui_checked --near-text "$MOD_LSPOSED" res=module_indicator)"
-      { [ -n "$z" ] && [ -n "$l" ]; } && break
+# _magisk_modules : one "id|title|disabled|removed" line per installed module.
+_magisk_modules() {
+  su_sh 'for d in /data/adb/modules/*; do [ -d "$d" ] || continue; id=$(basename "$d"); name=""; [ -r "$d/module.prop" ] && name=$(sed -n "s/^name=//p" "$d/module.prop" 2>/dev/null | head -n 1); dis=0; [ -e "$d/disable" ] && dis=1; rem=0; [ -e "$d/remove" ] && rem=1; printf "%s|%s|%s|%s\n" "$id" "$name" "$dis" "$rem"; done' 2>/dev/null | tr -d '\r'
+}
+
+# _find_module <spec> <space-separated aliases>
+# Matches spec (case-insensitive) against module id or module.prop name first, then the
+# aliases. Prints "id|title|disabled|removed"; rc1 if nothing matches.
+_find_module() {
+  local spec="$1" aliases="$2" list lspec id name dis rem lid lname alias la
+  list="$(_magisk_modules || true)"
+  lspec="$(printf '%s' "$spec" | tr '[:upper:]' '[:lower:]')"
+  while IFS='|' read -r id name dis rem; do
+    [ -n "$id" ] || continue
+    lid="$(printf '%s' "$id" | tr '[:upper:]' '[:lower:]')"
+    lname="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+    if [ "$lid" = "$lspec" ] || [ "$lname" = "$lspec" ]; then
+      printf '%s|%s|%s|%s\n' "$id" "$name" "$dis" "$rem"; return 0
     fi
-    swipr 0.5 0.75 0.5 0.30 350; nap "$NAP_SCROLL"
+  done <<EOF
+$list
+EOF
+  [ -n "$aliases" ] || return 1
+  for alias in $aliases; do
+    la="$(printf '%s' "$alias" | tr '[:upper:]' '[:lower:]')"
+    while IFS='|' read -r id name dis rem; do
+      [ -n "$id" ] || continue
+      lid="$(printf '%s' "$id" | tr '[:upper:]' '[:lower:]')"
+      lname="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+      if [ "$lid" = "$la" ] || [ "$lname" = "$la" ]; then
+        printf '%s|%s|%s|%s\n' "$id" "$name" "$dis" "$rem"; return 0
+      fi
+    done <<EOF
+$list
+EOF
   done
-  [ "$read_any" = 1 ] || { echo "  !! Modules screen unreadable (no usable UI snapshot)" >&2; return 1; }
-
-  [ "$z" = true ]  && ZN=ON
-  [ "$z" = false ] && ZN=OFF
-  [ "$l" = true ]  && LP=ON
-  [ "$l" = false ] && LP=OFF
-  # Both states must be definite. UNKNOWN cannot be folded into MOD, because "not known to
-  # be ON" is not the same as OFF, and every target state here is defined over both modules.
-  if [ "$ZN" = UNKNOWN ] || [ "$LP" = UNKNOWN ]; then
-    [ "$ZN" = UNKNOWN ] && echo "  !! '$MOD_ZNEXT' not found on the Modules list — set MOD_ZNEXT to its exact title" >&2
-    [ "$LP" = UNKNOWN ] && echo "  !! '$MOD_LSPOSED' not found on the Modules list — set MOD_LSPOSED to its exact title" >&2
-    return 1
-  fi
-  MOD=OFF; { [ "$ZN" = ON ] || [ "$LP" = ON ]; } && MOD=ON
-  return 0
-}
-tap_module() {   # toggle a module's switch by its title ($1)
-  ui_tap_when --near-text "$1" res=module_indicator
+  return 1
 }
 
-# open the LSPosed manager via the module's "Action" button (used by case 3)
-lsposed_action() {
-  open_magisk_modules
-  echo "tapping LSPosed 'Action' ..."
-  ui_tap_when --near-text "$MOD_LSPOSED" res=module_config; nap_long "$NAP_LSPOSED"
+# --- local module auto-install (cases 1-3) ----------------------------------
+# Missing modules are installed from one local folder of .zip files ($MODULE_DIR) via
+# Magisk's own CLI (`magisk --install-module`). A zip matches a required module when
+# its module.prop id or name equals the target id/name (or its alias), or when its
+# filename does. One zip per module; ambiguity stops rather than guessing.
+_norm_module_token() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' \
+    | sed 's/[^a-z0-9][^a-z0-9]*/-/g; s/^-//; s/-$//'
 }
 
-# --- set + verify Enforce/DenyList via the UI (one Settings session) ----------
-# _ui_toggle_state <anchor-label> <resource-id> -> ON | OFF | UNKNOWN
-# UNKNOWN covers both "no usable snapshot" and "that row is not on screen". Keeping it
-# distinct from OFF matters: the old inline `[ "$(ui_checked ...)" = true ] && x=ON` read
-# an unreadable screen as OFF, which is a real answer for half the target states.
-_ui_toggle_state() {
-  ui_dump || { printf 'UNKNOWN'; return 0; }
-  case "$(ui_checked --near-text "$1" res="$2")" in
-    true)  printf 'ON' ;;
-    false) printf 'OFF' ;;
-    *)     printf 'UNKNOWN' ;;
+_module_aliases() {
+  case "$1" in
+    znext)   [ "$MOD_ZNEXT" = "Zygisk Next" ] && printf '%s' "zygisksu zygisk_next" ;;
+    lsposed) [ "$MOD_LSPOSED" = "Zygisk - LSPosed" ] && printf '%s' "zygisk_lsposed zygisk_vector lsposed vector" ;;
   esac
 }
 
-# set_denylist_state <want_enf> <want_dl> <pkg> <search>
-# Opens Settings once; for each control reads its state from the UI, taps only if it
-# differs from wanted, then reads it back in place to confirm. Mismatch -> VERIFY_RC=1.
-set_denylist_state() {
-  local wenf="$1" wdl="$2" pkg="$3" search="$4"
-  echo "Enforce/DenyList (set + verify via UI):"
-  open_magisk_settings
-
-  # Enforce DenyList toggle — read, toggle if wrong, read back.
-  local uenf; uenf="$(_ui_toggle_state 'Enforce DenyList' selector_indicator)"
-  if [ "$uenf" != "$wenf" ]; then
-    echo "  Enforce DenyList $uenf -> $wenf"
-    ui_tap_when --near-text "Enforce DenyList" res=selector_indicator; nap "$NAP_MED"
-    uenf="$(_ui_toggle_state 'Enforce DenyList' selector_indicator)"
-  fi
-  echo "  enforce: $uenf (want $wenf)"
-  if [ "$uenf" = "$wenf" ]; then echo "  enforce PASS"; else echo "  enforce FAIL" >&2; VERIFY_RC=1; fi
-
-  # Target's denylist checkbox — Configure DenyList, search, read, toggle if wrong, read back.
-  #
-  # These two taps are REQUIRED, not best-effort. ui_tap_when returns 0 even when the
-  # element never appeared, so a miss here used to fall through to `inp text "$search"`
-  # and type the target package id into whatever happened to hold focus — some other
-  # app's search box or message field. The verdict still came out FAIL, but the name had
-  # already been typed somewhere it did not belong.
-  if ! ui_tap_req textequals="Configure DenyList"; then
-    echo "  denylist FAIL — 'Configure DenyList' never appeared; target name not typed" >&2
-    VERIFY_RC=1; back; nap 0.5; return 0
-  fi
-  nap "$NAP_NAV"
-  if ! { ui_tap_req clickable=true desccontains=Search || ui_tap_req res=search_button; }; then
-    echo "  denylist FAIL — DenyList search box not found; target name not typed" >&2
-    VERIFY_RC=1; back; nap 0.5; return 0
-  fi
-  nap "$NAP_SHORT"
-  inp text "$search"; nap "$NAP_NAV"
-  local uchk; uchk="$(_ui_toggle_state "$pkg" hide_expand_icon)"
-  if [ "$uchk" != "$wdl" ]; then
-    echo "  target '$pkg' $uchk -> $wdl"
-    ui_tap_when textequals="$pkg"; nap "$NAP_SHORT"                            # tap the target package row first
-    ui_tap_when --near-text "$pkg" res=hide_expand_icon; nap "$NAP_SHORT"      # then toggle its checkbox
-    uchk="$(_ui_toggle_state "$pkg" hide_expand_icon)"
-  fi
-  echo "  denylist checkbox: $uchk (want $wdl)"
-  if [ "$uchk" = "$wdl" ]; then echo "  denylist PASS"; else echo "  denylist FAIL" >&2; VERIFY_RC=1; fi
-  back; nap 0.5
+_zip_module_meta() {
+  python3 - "$1" 2>/dev/null <<'PYMOD'
+import sys, zipfile
+try:
+    with zipfile.ZipFile(sys.argv[1]) as z:
+        raw = z.read("module.prop")
+except Exception:
+    sys.exit(0)
+fields = {}
+for line in raw.decode("utf-8", "replace").splitlines():
+    line = line.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        continue
+    key, value = line.split("=", 1)
+    fields[key.strip()] = value.strip()
+module_id = fields.get("id", "")
+name = fields.get("name", "")
+if module_id or name:
+    print(module_id + "\t" + name)
+PYMOD
 }
 
-# --- modules UI verification --------------------------------------------------
-# verify_modules <want_mod> <reread> : reread=1 re-opens Modules and reads the switches;
-# reread=0 reuses apply_state's initial read. Mismatch -> VERIFY_RC=1.
+_token_in_list() {
+  local c="$1" t
+  [ -n "$c" ] || return 1
+  while IFS= read -r t; do
+    [ -n "$t" ] && [ "$c" = "$t" ] && return 0
+  done <<EOF
+$2
+EOF
+  return 1
+}
+
+_zip_matches_target() {
+  local zip="$1" spec="$2" aliases="$3" targets cands meta id name stem token c
+  targets="$(_norm_module_token "$spec")"
+  for token in $aliases; do
+    targets="$targets
+$(_norm_module_token "$token")"
+  done
+  stem="$(basename "$zip")"; stem="${stem%.*}"
+  cands="$(_norm_module_token "$stem")"
+  meta="$(_zip_module_meta "$zip" || true)"
+  if [ -n "$meta" ]; then
+    IFS=$'\t' read -r id name <<EOF
+$meta
+EOF
+    if [ -n "$id" ]; then cands="$cands
+$(_norm_module_token "$id")"; fi
+    if [ -n "$name" ]; then cands="$cands
+$(_norm_module_token "$name")"; fi
+  fi
+  while IFS= read -r c; do
+    if _token_in_list "$c" "$targets"; then return 0; fi
+  done <<EOF
+$cands
+EOF
+  return 1
+}
+
+# find_module_zip <spec> <aliases> <label> : print the single matching zip path.
+find_module_zip() {
+  local spec="$1" aliases="$2" label="$3" f base found="" count=0
+  if [ ! -d "$MODULE_DIR" ]; then
+    echo "  !! '$label' is not installed and the module folder does not exist: $MODULE_DIR" >&2
+    echo "     put the module .zip there or set MODULE_DIR to a folder of module .zip files" >&2
+    return 1
+  fi
+  while IFS= read -r f; do
+    base="$(basename "$f")"
+    case "$base" in ._*|.*) continue ;; esac
+    case "$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')" in
+      *.zip) ;;
+      *) continue ;;
+    esac
+    if _zip_matches_target "$f" "$spec" "$aliases"; then
+      found="${found}${f}
+"
+      count=$((count + 1))
+    fi
+  done < <(find "$MODULE_DIR" -maxdepth 1 -type f 2>/dev/null | LC_ALL=C sort)
+  case "$count" in
+    0)
+      echo "  !! '$label' is not installed and no .zip in $MODULE_DIR matches it" >&2
+      echo "     expected module id/name: $spec${aliases:+ or $aliases}" >&2
+      return 1 ;;
+    1) printf '%s' "$found"; return 0 ;;
+    *)
+      echo "  !! multiple .zip files in $MODULE_DIR match '$label':" >&2
+      printf '%s' "$found" | while IFS= read -r f; do echo "       $(basename "$f")" >&2; done
+      echo "     keep one .zip per module in $MODULE_DIR" >&2
+      return 1 ;;
+  esac
+}
+
+# install_module_zip <zip> <label> : push to /data/local/tmp and run Magisk's CLI.
+install_module_zip() {
+  local zip="$1" label="$2" base remote out
+  base="$(basename "$zip")"
+  remote="/data/local/tmp/bst-module-$$.zip"
+  echo "  installing '$label' from $base ..."
+  if ! adbx push "$zip" "$remote" >/dev/null 2>&1; then
+    echo "  !! could not push $base to the device" >&2
+    return 1
+  fi
+  if ! out="$(su_sh "magisk --install-module $(shq "$remote")" 2>&1)"; then
+    adbx shell "rm -f $(shq "$remote")" >/dev/null 2>&1 || true
+    echo "  !! magisk --install-module failed for $base${out:+: $out}" >&2
+    return 1
+  fi
+  adbx shell "rm -f $(shq "$remote")" >/dev/null 2>&1 || true
+  if [ -n "$out" ]; then printf '%s\n' "$out" | sed 's/^/  /'; fi
+  return 0
+}
+
+# ensure_module_present <spec> <aliases> : leave it installed, or install from $MODULE_DIR.
+ensure_module_present() {
+  local spec="$1" aliases="$2" line zip
+  line="$(_find_module "$spec" "$aliases" || true)"
+  [ -n "$line" ] && return 0
+  echo "  '$spec' is not installed — looking for a matching module .zip in $MODULE_DIR"
+  zip="$(find_module_zip "$spec" "$aliases" "$spec")" || return 1
+  install_module_zip "$zip" "$spec" || return 1
+  line="$(_find_module "$spec" "$aliases" || true)"
+  if [ -z "$line" ]; then
+    echo "  !! '$spec' was installed from $(basename "$zip") but is not listed in /data/adb/modules" >&2
+    return 1
+  fi
+  MODULE_INSTALLED=1
+  echo "  installed '$spec' from $(basename "$zip") — reboot required"
+  return 0
+}
+
+ensure_required_modules() {
+  ensure_module_present "$MOD_ZNEXT" "$(_module_aliases znext)" || return 1
+  ensure_module_present "$MOD_LSPOSED" "$(_module_aliases lsposed)" || return 1
+  return 0
+}
+
+# read_modules : set ZN/LP (ON/OFF) and their ids/titles from /data/adb/modules.
+# Both must be found and readable; a missing module is UNKNOWN, never folded into OFF.
+read_modules() {
+  ZN=UNKNOWN; LP=UNKNOWN; ZN_ID=""; ZN_TITLE=""; LP_ID=""; LP_TITLE=""
+  if ! has_su; then
+    echo "  !! root (su) is required to read Magisk module state" >&2
+    return 1
+  fi
+  if ! su_sh '[ -d /data/adb/modules ]' >/dev/null 2>&1; then
+    echo "  !! /data/adb/modules is unreadable — refusing to read a missing list as OFF" >&2
+    return 1
+  fi
+  local znext_aliases="" lsposed_aliases="" zline="" lline="" zdis="" zrem="" ldis="" lrem=""
+  znext_aliases="$(_module_aliases znext)"
+  lsposed_aliases="$(_module_aliases lsposed)"
+
+  zline="$(_find_module "$MOD_ZNEXT" "$znext_aliases" || true)"
+  lline="$(_find_module "$MOD_LSPOSED" "$lsposed_aliases" || true)"
+
+  if [ -n "$zline" ]; then
+    IFS='|' read -r ZN_ID ZN_TITLE zdis zrem <<EOF
+$zline
+EOF
+    if [ "$zrem" = 1 ]; then
+      echo "  !! '$ZN_TITLE' ($ZN_ID) is marked for removal — reinstall it before enabling" >&2
+      ZN=UNKNOWN
+    elif [ "$zdis" = 0 ]; then ZN=ON; else ZN=OFF; fi
+  fi
+  if [ -n "$lline" ]; then
+    IFS='|' read -r LP_ID LP_TITLE ldis lrem <<EOF
+$lline
+EOF
+    if [ "$lrem" = 1 ]; then
+      echo "  !! '$LP_TITLE' ($LP_ID) is marked for removal — reinstall it before enabling" >&2
+      LP=UNKNOWN
+    elif [ "$ldis" = 0 ]; then LP=ON; else LP=OFF; fi
+  fi
+
+  if [ "$ZN" = UNKNOWN ] || [ "$LP" = UNKNOWN ]; then
+    [ "$ZN" = UNKNOWN ] && echo "  !! '$MOD_ZNEXT' not found in /data/adb/modules — set MOD_ZNEXT to its module id or title" >&2
+    [ "$LP" = UNKNOWN ] && echo "  !! '$MOD_LSPOSED' not found in /data/adb/modules — set MOD_LSPOSED to its module id or title" >&2
+    return 1
+  fi
+  return 0
+}
+
+# set_module_state <module-id> <ON|OFF> : Magisk disables a module by creating
+# /data/adb/modules/<id>/disable; removing that file enables it again.
+set_module_state() {
+  local id="$1" want="$2" dir="/data/adb/modules/$1" upd="/data/adb/modules_update/$1"
+  # A freshly installed module can have a pending copy in modules_update until reboot;
+  # set the same disable flag in both so a reboot cannot quietly re-enable it.
+  case "$want" in
+    ON)
+      su_sh "rm -f $(shq "$dir/disable"); [ ! -d $(shq "$upd") ] || rm -f $(shq "$upd/disable")" >/dev/null 2>&1 || true
+      su_sh "[ ! -e $(shq "$dir/disable") ] && { [ ! -d $(shq "$upd") ] || [ ! -e $(shq "$upd/disable") ]; }" >/dev/null 2>&1 || {
+        echo "  !! could not enable module $id" >&2; return 1; } ;;
+    OFF)
+      su_sh "touch $(shq "$dir/disable"); [ ! -d $(shq "$upd") ] || touch $(shq "$upd/disable")" >/dev/null 2>&1 || true
+      su_sh "[ -e $(shq "$dir/disable") ] && { [ ! -d $(shq "$upd") ] || [ -e $(shq "$upd/disable") ]; }" >/dev/null 2>&1 || {
+        echo "  !! could not disable module $id" >&2; return 1; } ;;
+    *) echo "  !! invalid module target state: $want" >&2; return 1 ;;
+  esac
+  return 0
+}
+
+# launch_hma : open the Hide My Applist app (case 3 demo; its home screen shows whether
+# the Xposed module is activated). Override the package with HMA_PKG if needed.
+launch_hma() {
+  local pkg="${HMA_PKG:-com.tsng.hidemyapplist}"
+  if [ -n "$(adbx shell pm path --user current "$pkg" 2>/dev/null | tr -d '\r')" ]; then
+    echo "  demo: opening HMA ($pkg)"
+    launch "$pkg"
+    return 0
+  fi
+  echo "  WARN: HMA package '$pkg' is not installed — skipping HMA demo" >&2
+  return 1
+}
+
+# set_denylist_state <want-enforce> <want-member> <pkg>
+# Changes only what differs, via Magisk CLI, then reads it back.
+set_denylist_state() {
+  local wenf="$1" wdl="$2" pkg="$3"
+  echo "Enforce/DenyList (Magisk CLI):"
+  local cur enf act curdl
+  cur="$(dl_enforced 2>/dev/null || true)"
+  case "$cur" in 1) enf=ON ;; 0) enf=OFF ;; *) enf=UNKNOWN ;; esac
+  if [ "$enf" = UNKNOWN ]; then
+    echo "  enforce FAIL — could not read the DenyList setting" >&2
+    VERIFY_RC=1
+  else
+    if [ "$enf" != "$wenf" ]; then
+      echo "  Enforce DenyList $enf -> $wenf"
+      if [ "$wenf" = ON ]; then act=enable; else act=disable; fi
+      su_sh "magisk --denylist $act" >/dev/null 2>&1 || true
+      nap "$NAP_SHORT"
+      cur="$(dl_enforced 2>/dev/null || true)"
+      case "$cur" in 1) enf=ON ;; 0) enf=OFF ;; *) enf=UNKNOWN ;; esac
+    fi
+    echo "  enforce: $enf (want $wenf)"
+    if [ "$enf" = "$wenf" ]; then echo "  enforce PASS"; else echo "  enforce FAIL" >&2; VERIFY_RC=1; fi
+  fi
+
+  curdl=OFF
+  if dl_in_list "$pkg"; then curdl=ON; fi
+  if [ "$curdl" != "$wdl" ]; then
+    echo "  denylist '$pkg' $curdl -> $wdl"
+    if [ "$wdl" = ON ]; then
+      su_sh "magisk --denylist add $(shq "$pkg")" >/dev/null 2>&1 || true
+    else
+      su_sh "magisk --denylist rm $(shq "$pkg")" >/dev/null 2>&1 || true
+    fi
+    nap "$NAP_SHORT"
+    curdl=OFF
+    if dl_in_list "$pkg"; then curdl=ON; fi
+  fi
+  echo "  denylist: $curdl (want $wdl)"
+  if [ "$curdl" = "$wdl" ]; then echo "  denylist PASS"; else echo "  denylist FAIL" >&2; VERIFY_RC=1; fi
+}
+
+# verify_modules <want-mod> <reread> : reread=1 re-reads after the reboot; reread=0
+# reuses apply_state's initial read. Both Zygisk Next and LSPosed must match want-mod.
 verify_modules() {
-  local wmod="$1" reread="$2"
-  echo "Modules (verify via UI):"
+  local wmod="$1" reread="$2" want_zn=OFF want_lp=OFF
+  echo "Modules (Magisk files):"
   if [ "$reread" = 1 ]; then
-    open_magisk_modules
     read_modules || { echo "  modules FAIL — state could not be read" >&2; VERIFY_RC=1; return 0; }
-  else echo "  unchanged — reusing the initial UI read"; fi
-  echo "  modules: ZN=$ZN LP=$LP (want $wmod)"
-  if [ "$MOD" = "$wmod" ]; then echo "  modules PASS"; else echo "  modules FAIL" >&2; VERIFY_RC=1; fi
+  else echo "  unchanged — reusing the initial read"; fi
+  if [ "$wmod" = ON ]; then want_zn=ON; want_lp=ON; fi
+  echo "  modules: $ZN_TITLE=$ZN  $LP_TITLE=$LP (want $wmod)"
+  if [ "$ZN" = "$want_zn" ] && [ "$LP" = "$want_lp" ]; then
+    echo "  modules PASS"
+  else
+    echo "  modules FAIL" >&2; VERIFY_RC=1
+  fi
 }
 
 # --- the state engine ---------------------------------------------------------
-# apply_state <want_mod> <want_enf> <want_dl> <pkg> <search>   (values are ON/OFF)
-#   * changes only what differs   * reboots iff a module toggled
-#   * when turning modules OFF->ON, sets Enforce/DenyList AFTER the reboot (Zygisk live)
-#   * verifies each rule via the UI at the point it's touched; folds into VERIFY_RC
+# apply_state <want-mod> <want-enf> <want-dl> <pkg>   (values are ON/OFF)
+#   * reads state from Magisk CLI/files, changes only what differs
+#   * reboots iff a module toggled
+#   * when turning modules ON, sets Enforce/DenyList AFTER the reboot (Zygisk live)
+#   * verifies each rule from the actual state; folds into VERIFY_RC
 apply_state() {
-  local wmod="$1" wenf="$2" wdl="$3" pkg="$4" search="$5"
+  local wmod="$1" wenf="$2" wdl="$3" pkg="$4"
   VERIFY_RC=0
+  MODULE_INSTALLED=0
 
-  open_magisk_modules
-  # Without a trustworthy starting state there is nothing to diff against, and guessing
-  # would mean toggling modules based on a blank screen. Stop and let the verdict be FAIL.
+  if ! has_su; then
+    echo "!! root (su) is required to change Magisk state — refusing to guess." >&2
+    VERIFY_RC=1
+    return 0
+  fi
+  if ! ensure_required_modules; then
+    echo "!! cannot prepare the required Magisk modules — refusing to guess." >&2
+    VERIFY_RC=1
+    return 0
+  fi
   if ! read_modules; then
     echo "!! cannot read the current module state — refusing to change it blind." >&2
     VERIFY_RC=1
     return 0
   fi
-  local cenf=OFF; if [ "$(dl_enforced)" = "1" ]; then cenf=ON; fi
-  local cdl=OFF;  if dl_in_list "$pkg"; then cdl=ON; fi
-  echo "current: modules=$MOD (ZN=$ZN LP=$LP)  enforce=$cenf  denylist=$cdl"
+  local cenf=OFF cur; cur="$(dl_enforced 2>/dev/null || true)"; [ "$cur" = 1 ] && cenf=ON
+  local cdl=OFF; if dl_in_list "$pkg"; then cdl=ON; fi
+  echo "current: modules ZN=$ZN($ZN_TITLE) LP=$LP($LP_TITLE)  enforce=$cenf  denylist=$cdl"
   echo "target : modules=$wmod  enforce=$wenf  denylist=$wdl"
 
-  local modchg=0; if [ "$MOD" != "$wmod" ]; then modchg=1; fi
+  local want_zn=OFF want_lp=OFF
+  if [ "$wmod" = ON ]; then want_zn=ON; want_lp=ON; fi
+  local modchg=0 zchg=0 lchg=0
+  if [ "$ZN" != "$want_zn" ]; then zchg=1; modchg=1; fi
+  if [ "$LP" != "$want_lp" ]; then lchg=1; modchg=1; fi
+  if [ "$MODULE_INSTALLED" = 1 ]; then
+    echo "newly installed module(s) need a reboot to load"
+    modchg=1
+  fi
 
   if [ "$modchg" = 1 ]; then
-    echo "modules $MOD -> $wmod"
-    if [ "$wmod" = ON ]; then
-      [ "$ZN" = OFF ] && { tap_module "$MOD_ZNEXT";   nap "$NAP_NAV"; }
-      [ "$LP" = OFF ] && { tap_module "$MOD_LSPOSED"; nap "$NAP_NAV"; }
-    else
-      [ "$ZN" = ON ]  && { tap_module "$MOD_ZNEXT";   nap "$NAP_NAV"; }
-      [ "$LP" = ON ]  && { tap_module "$MOD_LSPOSED"; nap "$NAP_NAV"; }
+    echo "modules -> $wmod"
+    if [ "$zchg" = 1 ]; then
+      echo "  $ZN_TITLE $ZN -> $want_zn"
+      set_module_state "$ZN_ID" "$want_zn" || VERIFY_RC=1
+    fi
+    if [ "$lchg" = 1 ]; then
+      echo "  $LP_TITLE $LP -> $want_lp"
+      set_module_state "$LP_ID" "$want_lp" || VERIFY_RC=1
     fi
   fi
 
   local defer=0
-  if [ "$wmod" = ON ] && [ "$MOD" = OFF ]; then defer=1; fi
-  if [ "$defer" = 0 ]; then set_denylist_state "$wenf" "$wdl" "$pkg" "$search"; fi
+  if [ "$wmod" = ON ] && [ "$modchg" = 1 ]; then defer=1; fi
+  if [ "$defer" = 0 ]; then set_denylist_state "$wenf" "$wdl" "$pkg"; fi
 
   if [ "$modchg" = 1 ]; then do_reboot; fi
 
-  if [ "$defer" = 1 ]; then set_denylist_state "$wenf" "$wdl" "$pkg" "$search"; fi
+  if [ "$defer" = 1 ]; then set_denylist_state "$wenf" "$wdl" "$pkg"; fi
 
   verify_modules "$wmod" "$modchg"
+}
+
+# --- opt-in evidence bundle + demo tour (RECORD=1) ----------------------------
+# With RECORD=1 every case writes one bundle under $RECORDINGS_DIR:
+#   <package>_case<N>_<timestamp>/{video,screenshots,logs,meta.json,report.html,SHA256SUMS.txt}
+# Auto mode records screenrecord chunks and captures checkpoint screenshots. Secure mode
+# (EVIDENCE_MODE=secure, for FLAG_SECURE apps) uses an external camera command
+# (EVIDENCE_CAMERA_CMD with {out}) or manual start/stop, and asks for a manual photo at
+# each checkpoint while still saving UI XML and logcat. Kept opt-in because recording
+# itself can be detected; the verdict still comes from the state checks, never the tour.
+RECORDINGS_DIR="${RECORDINGS_DIR:-$BST_AUTOMATION/recordings}"
+EVIDENCE_PY="$LIB/py/evidence.py"
+EVIDENCE_ACTIVE=0
+EVIDENCE_DIR=""
+EVIDENCE_MODE="${EVIDENCE_MODE:-auto}"
+
+evidence_active() { [ "${EVIDENCE_ACTIVE:-0}" = 1 ]; }
+
+evidence_start() {
+  if evidence_active; then return 0; fi
+  [ "${RECORD:-0}" = 1 ] || return 0
+  local scenario="${1:-${CASE_NAME:-case}}" pkg="${2:-${TARGET_PKG:-}}" mode="${EVIDENCE_MODE:-auto}" dir
+  local case_name="${CASE_NAME:-$(basename "${0:-case}")}"
+  case "$mode" in auto|secure) ;; *) echo "  WARN: EVIDENCE_MODE='$mode' is not auto or secure — using auto" >&2; mode=auto ;; esac
+  mkdir -p "$RECORDINGS_DIR" 2>/dev/null || { echo "  WARN: cannot create $RECORDINGS_DIR — evidence off" >&2; return 0; }
+  if ! dir="$(python3 "$EVIDENCE_PY" start --scenario "$scenario" --case "$case_name" --package "$pkg" --serial "${DEV_SERIAL:-}" --mode "$mode" --base-dir "$RECORDINGS_DIR")"; then
+    echo "  WARN: evidence could not start — continuing without it." >&2
+    return 0
+  fi
+  dir="$(printf '%s\n' "$dir" | tail -n1 | tr -d '\r')"
+  [ -n "$dir" ] || { echo "  WARN: evidence returned no directory — continuing without it." >&2; return 0; }
+  EVIDENCE_DIR="$dir"; EVIDENCE_MODE="$mode"; EVIDENCE_ACTIVE=1
+  export EVIDENCE_DIR EVIDENCE_MODE
+  echo "  evidence: on ($mode) -> $EVIDENCE_DIR"
+  return 0
+}
+
+evidence_checkpoint() {
+  evidence_active || return 0
+  python3 "$EVIDENCE_PY" checkpoint "$EVIDENCE_DIR" --label "$1" --note "${2:-}" \
+    || echo "  WARN: evidence checkpoint '$1' failed" >&2
+  return 0
+}
+
+evidence_note() {
+  evidence_active || return 0
+  python3 "$EVIDENCE_PY" note "$EVIDENCE_DIR" --text "$1" \
+    || echo "  WARN: evidence note failed" >&2
+  return 0
+}
+
+evidence_log_text() {
+  evidence_active || return 0
+  printf '%s\n' "$2" > "$EVIDENCE_DIR/logs/$1" 2>/dev/null || true
+  return 0
+}
+
+evidence_capture_magisk_state() {
+  evidence_active || return 0
+  local name="${1:-magisk_state.txt}"
+  {
+    echo "# captured $(date '+%Y-%m-%d %H:%M:%S')"
+    magisk_detect >/dev/null 2>&1 || true
+    printf 'variant=%s\n' "${MAGISK_VARIANT:-}"
+    printf 'manager_package=%s\n' "${MAGISK_PKG:-}"
+    printf 'manager_version=%s (%s)\n' "${MAGISK_VERSION_NAME:-?}" "${MAGISK_VERSION_CODE:-?}"
+    printf 'binary_version=%s (code %s)\n' "${MAGISK_VERSION_STR:-?}" "${MAGISK_VERSION_BIN:-?}"
+    printf 'module_installed_now=%s\n' "${MODULE_INSTALLED:-0}"
+    echo "modules (id|title|disabled|removed):"
+    _magisk_modules || true
+    printf 'denylist_enforce=%s\n' "$(dl_enforced 2>/dev/null || true)"
+    echo "denylist_packages:"
+    su_sh 'magisk --denylist ls' 2>/dev/null | tr -d '\r' || true
+  } > "$EVIDENCE_DIR/logs/$name" 2>/dev/null || true
+  return 0
+}
+
+evidence_finalize() {
+  local outcome="${1:-completed}" detail="${2:-}"
+  evidence_active || return 0
+  python3 "$EVIDENCE_PY" finalize "$EVIDENCE_DIR" --outcome "$outcome" --detail "$detail" \
+    || { echo "  WARN: evidence finalize failed" >&2; return 0; }
+  EVIDENCE_ACTIVE=0
+  return 0
+}
+
+evidence_finalize_verdict() {
+  evidence_active || return 0
+  if [ "${VERIFY_RC:-1}" = 0 ]; then
+    evidence_finalize passed "Magisk CLI/files state verified"
+  else
+    evidence_finalize failed "Magisk CLI/files state verification failed"
+  fi
+}
+
+_bst_cleanup() {
+  local rc="${1:-0}"
+  trap - EXIT
+  u2_stop 2>/dev/null || true
+  rm -f "$UI_XML" 2>/dev/null || true
+  if evidence_active; then
+    if [ "$rc" = 130 ] || [ "$rc" = 143 ]; then
+      evidence_finalize interrupted "case interrupted (rc=$rc)" || true
+    elif [ "$rc" = 0 ]; then
+      evidence_finalize completed "case exited" || true
+    else
+      evidence_finalize failed "case exited early (rc=$rc)" || true
+    fi
+  fi
+  exit "$rc"
+}
+
+# demo_tour <with-hma>: opens Magisk -> Modules -> HMA app when wanted -> target.
+magisk_demo_tour() {
+  local with_hma="${1:-0}"
+  if open_magisk_modules; then
+    nap_long 2
+    evidence_checkpoint magisk_modules "Magisk -> Modules"
+    if [ "$with_hma" = 1 ]; then
+      if launch_hma; then
+        nap_long 2
+        evidence_checkpoint hma "Hide My Applist"
+      else
+        evidence_note "HMA demo skipped: package not installed"
+      fi
+    fi
+  else
+    evidence_note "demo tour: could not open Magisk -> Modules"
+  fi
+  if [ -n "${TARGET_PKG:-}" ]; then
+    echo "opening target app: $TARGET_PKG"
+    launch "$TARGET_PKG"
+    nap_long 3
+    evidence_checkpoint target_launched "target app launched: $TARGET_PKG"
+  fi
+}
+
+# recorded_demo_open_target <with-hma> : with RECORD=1, tour + checkpoints; otherwise
+# just launch the target. Always opens the target app and returns 0.
+recorded_demo_open_target() {
+  local with_hma="${1:-0}"
+  evidence_start "${CASE_NAME:-case}"
+  if evidence_active; then
+    evidence_capture_magisk_state
+    magisk_demo_tour "$with_hma" || true
+    return 0
+  fi
+  open_target
 }
 
 # reopen_loop [package] : offer to launch the target again, as often as wanted.
@@ -618,6 +1098,7 @@ apply_state() {
 # declining it, or an EOF, is not a failure.
 reopen_loop() {
   local pkg="${1:-${TARGET_PKG:-}}" ans
+  if [ "${REOPEN:-}" = 0 ]; then return 0; fi
   [ -n "$pkg" ] || return 0
   while :; do
     echo
@@ -643,10 +1124,11 @@ open_target() {
 VERIFY_RC=1
 verdict_exit() {
   echo
+  evidence_finalize_verdict
   if [ "${VERIFY_RC:-1}" = 0 ]; then
-    echo "VERDICT: PASS — all rules match target (verified via UI)"
+    echo "VERDICT: PASS — all rules match target (verified from Magisk CLI/files)"
     exit 0
   fi
-  echo "VERDICT: FAIL — UI state does not match target (see the FAIL lines above)" >&2
+  echo "VERDICT: FAIL — device state does not match target (see the FAIL lines above)" >&2
   exit 1
 }

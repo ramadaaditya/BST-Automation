@@ -1,6 +1,6 @@
 # BST Tools Automation: Context
 
-Last updated: 2026-10-29 · Contact: Mohammad Azri Khairuddin
+Last updated: 2026-12-21 · Contact: Mohammad Azri Khairuddin
 
 ## 1. What this is
 
@@ -84,11 +84,11 @@ here is used outside that scope.
 | `lib/base.sh` | Paths, menu parsing, number validation, and the shared timing (`nap`, `DELAY_SCALE`, `NAP_*`, `TAP_RETRIES`) |
 | `lib/devices.sh` | Device and platform detection |
 | `lib/preflight.sh` | The dependency report |
-| `lib/android/common.sh` | adb wrappers, the UI layer (`ui_dump`, `ui_find`, `ui_tap*`), the Magisk state engine |
+| `lib/android/common.sh` | adb wrappers, the UI layer (`ui_dump`, `ui_find`, `ui_tap*`), the Magisk CLI/files state engine, module auto-install, the evidence wrappers and demo tour |
 | `lib/android/mtmanager.sh` | MT Manager helpers (cases 4, 5, 7, 8) |
 | `lib/android/device-ready.sh` | Keyguard / PIN |
 | `lib/android/emulator-extract.sh` | Case 8's extraction step |
-| `lib/android/py/` | `uifind.py` (element lookup), `u2driver.py` (persistent uiautomator2 agent), `emulator-case.py`, `app-info.py` |
+| `lib/android/py/` | `uifind.py` (element lookup), `u2driver.py` (persistent uiautomator2 agent), `emulator-case.py`, `app-info.py`, `evidence.py` (evidence bundle, detached video/logcat workers, report) |
 | `lib/ios/device.sh` | App inventory, install/uninstall, launch, the opening checks (`ios_general_rules`) |
 | `lib/ios/ui.sh` | The iOS tap layer (`ios_tap_req`, `ios_find`, `ios_use_picker`, …) |
 | `lib/ios/py/iosdriver.py` | Persistent frida driver; one process, commands over stdin |
@@ -102,7 +102,9 @@ nothing in `lib/ios` knows about adb.
 
 | Mechanism | What it does | Where |
 |---|---|---|
-| Magisk state engine | Cases 1–3 are declarative: `apply_state <modules> <enforce-denylist> <target-in-denylist>`. It reads the current state, changes only what differs, reboots only if a module toggled, then re-verifies. The exit code is the verdict. | `common.sh` |
+| Magisk state engine | Cases 1–3 are declarative: `apply_state <modules> <enforce-denylist> <target-in-denylist>`. It reads module state from `/data/adb/modules/*` flags and DenyList from `magisk --sqlite` / `magisk --denylist`, changes only what differs, reboots only if a module toggled, then re-verifies. Variant- and language-independent across Magisk builds. The exit code is the verdict. | `common.sh` |
+| Module auto-install | If a required module is missing, `ensure_required_modules` finds one matching `.zip` in `$MODULE_DIR` (by `module.prop` id/name or filename; one per module, ambiguity fails) and installs it via `magisk --install-module`, then reboots/verifies like any other module change. `disable` is written to both `modules/` and a pending `modules_update/` copy. | `common.sh`, `base.sh` |
+| Evidence bundle + demo tour | With `RECORD=1` every Android case (1–8) writes `$RECORDINGS_DIR/<package>_case<N>_<timestamp>/` holding `video/`, `screenshots/`, `logs/`, `meta.json`, `report.html`, `SHA256SUMS.txt`. Auto mode records screenrecord chunks and screencap checkpoints; secure mode (`EVIDENCE_MODE=secure`, for `FLAG_SECURE` apps) uses `EVIDENCE_CAMERA_CMD` or manual camera start/stop, saves UI XML dumps, and asks for manual photos. Logcat, device/integrity/signing snapshots, and per-case tool logs are automatic. Cases 1–3 checkpoint the demo tour (Magisk → Modules → HMA for case 3 → target app); case 8 starts evidence inside `emulator-case.py` once the emulator boots. Evidence starts after state/reboot; the verdict still comes from state checks, never the tour. | `common.sh`, `evidence.py`, `emulator-case.py` |
 | uiautomator2 agent | A persistent agent on the device. A hierarchy dump takes ~0.23s instead of ~2s. | `u2driver.py` |
 | Element lookup | Finds elements by `text`, `resource-id` or `content-desc` and taps them at their own bounds, so screen size and density need no tuning. A `--near-text` match must land on that label's own row. | `uifind.py` |
 | Four Android tap helpers | They differ only in what happens on a miss:<br>• `ui_tap` uses the existing snapshot<br>• `ui_tap_fresh` dumps first<br>• `ui_tap_when` retries, then gives up quietly<br>• `ui_tap_req` retries, then fails loudly | `common.sh` |
@@ -120,7 +122,7 @@ nothing in `lib/ios` knows about adb.
 | Limit | Why | Workaround |
 |---|---|---|
 | English-only UI strings | Every match is an English UI string | Keep test devices in English |
-| `resource-id`s belong to Magisk, MT Manager and the system installer | An update to those apps can rename them | Fix the id in the lib or case. For module titles, set `MOD_ZNEXT` / `MOD_LSPOSED`. |
+| English UI strings and `resource-id`s in the UI flows | MT Manager, the installer and the Magisk demo tour can be renamed or localized | Fix the id/label in the lib or case. Magisk state setup (cases 1–3) uses CLI/files, not UI ids. For module ids/titles set `MOD_ZNEXT` / `MOD_LSPOSED`; HMA package via `HMA_PKG`. |
 | iOS cannot synthesise a touch | iOS 16 removed the internals that needed (`UITouch._view`, `_touchesEvent`) | Call the handler directly; the route is reported |
 | iOS share sheet | It draws third-party app names out of process | Case 4 taps the cell by what it does, then confirms TrollStore came to the front |
 | SpringBoard is off-limits | Injecting it leads to Safe Mode (rule 3.1) | Pre-grant permissions from the hidden Settings copy; leave anything else to the operator |
@@ -137,7 +139,7 @@ nothing in `lib/ios` knows about adb.
 | **Ask before touching any system process.** | The same crash-after-detach applies to every process (Settings crashed 3 times) | Tool apps can take it because they get restarted; system processes can't |
 | **No client identifiers, serials, PINs or device names in the repo** | `TARGET_PREFIX` is asked at run time; the PIN lives only in the running process | Client data leaks through git history or the shared bundle |
 | **Never read a missing row as "off"** | An absent switch looks exactly like an "off" one, and "off" is case 1's target state | A false PASS without the module ever being seen. This has happened. |
-| **Drive the real UI; no `adb shell` shortcuts to build a state** | A shortcut can leave an artefact the app can tell apart from the real thing | You end up testing the shortcut, not the defence |
+| **Drive the real UI for installs, extraction, launches and the demo tour; Magisk state (cases 1–3) may be set through Magisk's own CLI/files** | The manager UI is too build-specific (resource-ids, labels, Compose state) to be a reliable state engine across Magisk variants; Magisk CLI and module flags write the same state the UI does | Arbitrary `adb shell` shortcuts that leave artefacts the app can detect are still forbidden; the shortcut must not be what gets tested |
 
 ### 3.2 Conventions
 
@@ -160,7 +162,7 @@ nothing in `lib/ios` knows about adb.
 | **iOS case 2: Dopamine + vnodebypass** | **Todo** | **vnodebypass blocks every frida injection** (measured), so nothing frida-driven can run once it's on. Order: grant permissions (`ios_grant`) → turn on vnodebypass last → launch the app. The reopen loop must not need frida. The case should end by telling the operator to turn vnodebypass off. |
 | **iOS case 3: palera1n + Shadow** | **Todo** | Confirm frida-server runs on palera1n; decide what to set vs. verify, same as case 1 |
 | **iOS case 6: Hook** | **Todo** | • Mirror Android case 4: `HOOK_DIR`, `MODE` spawn/attach, and replaying the hook without restarting the server<br>• Caveat: after frida detaches, the app can crash on its next ObjC exception. That crash comes from frida, **not from RASP**, so kill the app and relaunch it cleanly before reading a verdict. |
-| **Screen-record every run to the Mac** | **Todo** | • Start recording just before `bash "$TARGET"` in `run-scenarios.sh` and stop when the case returns, after the reopen loop. Save to `recordings/<date>_<platform>-case<N>_<pkg>.mp4`, kept out of git like `extracted/`.<br>• Android: scrcpy (new install). iOS: capture over USB the way QuickTime does (needs a small helper; ffmpeg is already installed).<br>• **Check first:** the client app's screens may record as black (secure screens on Android, blanking while captured on iOS). Android: `adb shell screenrecord --time-limit 10 /sdcard/t.mp4`. iOS: QuickTime → New Movie Recording → choose the iPhone.<br>• Make it opt-in (`RECORD=1`) and print `recording: on`, because the app can detect recording (Android 15, `UIScreen.isCaptured` on iOS), which could change the verdict.<br>• Android cases 2 and 3 reboot, which cuts the recording, so expect 2 files. Case 8 `exec`s away and would need to stop doing that. |
+| **Evidence bundles for Android** | **Stage 1–2 done.** All Android cases 1–8 write opt-in `RECORD=1` bundles: auto screenrecord chunks + checkpoint screenshots, and `EVIDENCE_MODE=secure` (external camera or manual start/stop, UI XML dumps, manual photos) for `FLAG_SECURE` apps. Logs/snapshots/meta/report/SHA are generated per bundle; `EVIDENCE_NO_PAUSE` handles batch prompts. | • Remaining optional: KernelSU Next module install, restore baseline after session, iOS capture (QuickTime/USB/ffmpeg)<br>• Live validation on a physical Android device still to run<br>• Keep opt-in and print `evidence: on`, since recording itself can be detected |
 | Which device runs which jailbreak | Open | Probably one phone per jailbreak: Dopamine is the current test iPhone (iOS 16.0), and palera1n only runs on checkm8 devices (A11 or older) |
 | `lib/base.sh:56`: `clean_path` drops every backslash | Known shortcut | Fix only if a path with a real backslash ever shows up |
 | `lib/ios/js/uitree.js:534`: the window list scans the heap on every call | Known shortcut | If dumps get slow on a big app, only scan when the app's own window list looks empty |
@@ -172,9 +174,10 @@ nothing in `lib/ios` knows about adb.
 | frida fails on **every** app at once ("refused to load frida-agent"), the crash report says `KERN_CODESIGN_ERROR`, but `/var/jb` binaries still spawn | **vnodebypass is on**, for example left on after iOS case 2 | Turn vnodebypass off. Check this **first**. |
 | iPhone is in Safe Mode after a run | Something injected SpringBoard | See rule 3.1; find what attached to SpringBoard |
 | A tool app (Settings, TrollFools) crashes a while after a run | Same stale hook left by a frida detach | Expected for tool apps; restart the app |
-| Cases 1–3 stop with "module not found" | Your Magisk build labels the modules differently | Set `MOD_ZNEXT` / `MOD_LSPOSED` |
+| Cases 1–3 stop with "module not found" | Your Magisk build uses a different module id/title | Set `MOD_ZNEXT` / `MOD_LSPOSED` (id or title). Built-in aliases cover Zygisk Next and LSPosed/Vector |
 | Magisk state is read wrong, or results are flaky | Settles too short for this device | Set `DELAY_SCALE=2` and leave `NAP_MAX` unset |
 | "No third-party package matches" | Wrong `TARGET_PREFIX`, or the app isn't installed | Check the prefix; install the app first |
 | iOS prints `verify: UNAVAILABLE` | No libimobiledevice, or devicectl on iOS < 17 | `brew install libimobiledevice ideviceinstaller` |
 | iOS case 5: "the picker's folder has no .dylib" | The dylib isn't in the folder the picker opens | Put it there and run again |
 | Buttons not found on some device | The device isn't in English | Switch the device language to English |
+| Auto evidence video is black / screenshots blank | App sets `FLAG_SECURE` | Run with `EVIDENCE_MODE=secure` and `EVIDENCE_CAMERA_CMD` (or manual camera); UI XML and logcat are still captured automatically |

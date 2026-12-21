@@ -220,11 +220,20 @@ c7_main() {
     || { c7_fail "Target package is not installed: $PKG"; return 1; }
   detect_size
   echo "Case 7: extract and re-sign $PKG on ${DEV_NAME:-$DEV_SERIAL}"
+  evidence_start "Case 7 — Certificate Tamper" "$PKG"
   mt_launch_fresh || return 1
   mt_require_login || return 1
   mt_extract "$PKG" || return 1
+  evidence_checkpoint apk_extracted "APK extracted via MT Manager: $MT_APK_PATH"
   c7_sign "$MT_APK_PATH" || return 1
+  evidence_note "extracted=$MT_APK_PATH signed=$SIGNED_PATH"
+  evidence_checkpoint signed_apk_ready "re-signed APK ready: $(basename "$SIGNED_PATH")"
   c7_install || return 1
+  if evidence_active; then
+    nap_long 2
+    evidence_checkpoint app_launched "re-signed build installed and launched: $PKG"
+  fi
+  evidence_finalize completed "APK extracted, re-signed in MT Manager, installed and launched (package $PKG)"
   echo "Case 7 complete: signed build installed and launch requested for $PKG."
   reopen_loop "$PKG"
 }

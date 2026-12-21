@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Case 8: prepare an APK set while an Android Studio AVD starts, then install."""
+import hashlib
 import os
 import shlex
 from pathlib import Path
@@ -17,6 +18,8 @@ LIB = PYLIB.parent                            # Automation/lib/android (the .sh 
 # Same tree as lib/base.sh: BST_ROOT holds Automation/ and the author's fridaenv/.
 # run-scenarios.sh exports it; the fallback keeps a direct `python3 emulator-case.py` working.
 BST_ROOT = Path(os.environ.get("BST_ROOT") or LIB.parents[2])
+sys.path.insert(0, str(PYLIB))
+from evidence import Evidence
 
 
 def _nap(seconds):
@@ -310,7 +313,49 @@ def inspect_apks(aapt, files):
     return [r[0] for r in ordered], fields, set().union(*(r[2] for r in records))
 
 
-def install_and_launch(serial, files, info, is_bundle, native):
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def start_evidence(serial, info, source):
+    if os.environ.get("RECORD", "0").strip() != "1":
+        return None
+    try:
+        mode = os.environ.get("EVIDENCE_MODE", "auto").strip().lower()
+        if mode not in ("auto", "secure"):
+            print(f"  WARN: EVIDENCE_MODE={mode!r} is not auto or secure — using auto", file=sys.stderr)
+            mode = "auto"
+        ev = Evidence(
+            scenario="Case 8 — Emulator",
+            case=os.environ.get("CASE_NAME", "case8-emulator.sh"),
+            package=info["name"],
+            version=info.get("versionName", ""),
+            serial=serial,
+            mode=mode,
+            base_dir=os.environ.get("RECORDINGS_DIR") or None,
+        )
+        directory = ev.start()
+        print(f"  evidence: on ({ev.mode}) -> {directory}")
+        digest = file_sha256(source)
+        ev.save_text("apk_info.txt", "\n".join([
+            f"source={source.name}",
+            f"source_sha256={digest}",
+            f"package={info.get('name', '')}",
+            f"versionName={info.get('versionName', '')}",
+            f"versionCode={info.get('versionCode', '')}",
+        ]) + "\n")
+        ev.note(f"source={source.name} sha256={digest}")
+        return ev
+    except Exception as error:
+        print(f"  WARN: evidence could not start: {error}", file=sys.stderr)
+        return None
+
+
+def install_and_launch(serial, files, info, is_bundle, native, ev=None):
     supported = set(adb(serial, "shell", "getprop", "ro.product.cpu.abilist").split(","))
     if native and not native.intersection(supported):
         raise RuntimeError(f"APK ABI {sorted(native)} does not match emulator {sorted(supported)}. Existing app was not uninstalled.")
@@ -332,6 +377,10 @@ def install_and_launch(serial, files, info, is_bundle, native):
     adb(serial, "shell", "wm", "dismiss-keyguard")
     print(f"Launching {package} inside {serial} ...")
     adb(serial, "shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1")
+    if ev:
+        time.sleep(_nap(3))
+        ev.checkpoint("app_launched", f"clean install launched on {serial}")
+        ev.finalize("completed", f"APK installed on {info['name']} ({info.get('versionName', 'unknown')}) and launched")
     print("Case 8 complete: clean install and launch requested. Emulator left running.")
     reopen_loop(serial, package)
 
@@ -341,6 +390,8 @@ def reopen_loop(serial, package):
 
     Emulator detection can hinge on a cold start, so one launch is often not the whole
     answer, and relaunching is far cheaper than re-running the install."""
+    if os.environ.get("REOPEN", "").strip().lower() in ("0", "n", "no", "false"):
+        return
     while True:
         try:
             answer = input(f"  open {package} again? [y/N]: ").strip().lower()
@@ -389,7 +440,17 @@ def main():
             raise RuntimeError("Extracted APK package differs from the selected source package.")
         print(f"[{info['name']}] {info.get('versionName', 'unknown')} ({info['versionCode']})")
         wait_for_emulator(serial, name, process, log, timeout)
-        install_and_launch(serial, files, info, source.suffix.lower() == ".apks", native)
+        ev = start_evidence(serial, info, source)
+        try:
+            install_and_launch(serial, files, info, source.suffix.lower() == ".apks", native, ev=ev)
+        except BaseException as error:
+            if ev:
+                outcome = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
+                try:
+                    ev.finalize(outcome, str(error) or error.__class__.__name__)
+                except Exception:
+                    pass
+            raise
 
 
 if __name__ == "__main__":

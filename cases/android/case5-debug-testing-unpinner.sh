@@ -11,8 +11,9 @@
 #  * Auto mode extracts the APK from the device with MT Manager (must be LOGGED IN; the
 #    script exits if it sees "Not logged in"). Split bundles (.apks) are converted to a
 #    single apk via MT Manager's "Convert to apk". The APK lands in fridaenv/.
-#  * `android-unpinner all` reports "No ADB Device Detected" and exits non-zero at its
-#    install step AFTER creating <name>.unpinned.apk — expected; we install via adb.
+#  * Only `android-unpinner patch-apks` is used: it creates <name>.unpinned.apk without
+#    touching the device. `all` would also install and inject Frida gadget when a device
+#    happens to be connected; the install and launch below stay under this case's control.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 source "$HERE/../../lib/android/common.sh"                      # adbx(), launch(), ui_dump(), $UI_XML, LIB
@@ -63,12 +64,8 @@ extract_apk() {
 # --- 1) Python environment (android-unpinner only runs inside the venv) --------
 ans="${USE_VENV:-}"
 if [ -z "$ans" ]; then
-  # Only meaningful where a fridaenv venv exists; elsewhere android-unpinner comes from PATH.
-  if [ -f "$FRIDAENV/bin/activate" ]; then
-    read -rp "1) Are you using the Python virtual env (fridaenv)? [Y/n]: " ans
-  else
-    ans=n
-  fi
+  # Auto-detect: use the fridaenv venv when it exists, otherwise rely on PATH.
+  if [ -f "$FRIDAENV/bin/activate" ]; then ans=y; else ans=n; fi
 fi
 case "$ans" in
   n|N|0) echo "   not using venv — will auto-detect android-unpinner on PATH / in fridaenv." ;;
@@ -82,8 +79,10 @@ esac
 
 # --- 2) android-unpinner location (blank = auto-detect) -----------------------
 UIN="${UNPINNER:-}"
-if [ -z "$UIN" ]; then read -rp "2) android-unpinner location (blank = auto-detect): " UIN; fi
-UNPINNER_CMD="$(resolve_unpinner "$UIN")" || { echo "!! android-unpinner not found${UIN:+ at: $UIN}." >&2; exit 1; }
+UNPINNER_CMD="$(resolve_unpinner "$UIN")" || {
+  echo "!! android-unpinner not found${UIN:+ at: $UIN} — put it on PATH or in $FRIDAENV/bin, or set UNPINNER." >&2
+  exit 1
+}
 echo "   using: $UNPINNER_CMD"
 
 # --- 3) APK source: auto-extract from the device, or a manual local path ------
@@ -122,13 +121,20 @@ case "$SRC" in
 esac
 echo "   APK: $APK"
 
-# --- 5) run `android-unpinner all` (patches; install step errors — expected) --
-echo "4) running: $(basename "$UNPINNER_CMD") all \"$APK\""
-echo "   (the 'No ADB Device Detected' error at the install step is expected here)"
-"$UNPINNER_CMD" all "$APK" || true                   # tolerate the install-step failure
+evidence_start "Case 5 — Debug Testing (android-unpinner)" "$PKG"
+evidence_note "APK=$APK package=$PKG"
+
+# --- 5) run `android-unpinner patch-apks` (local patch only; device untouched) --
+echo "4) patching locally: $(basename "$UNPINNER_CMD") patch-apks \"$APK\""
+if evidence_active; then
+  "$UNPINNER_CMD" patch-apks "$APK" 2>&1 | tee -a "$EVIDENCE_DIR/logs/build_tools.log" || true
+else
+  "$UNPINNER_CMD" patch-apks "$APK" || true
+fi
 UNPINNED="${APK%.*}.unpinned.${APK##*.}"             # foo.apk -> foo.unpinned.apk
 [ -f "$UNPINNED" ] || { echo "!! patched APK was not produced: $UNPINNED" >&2; exit 1; }
 echo "   patched APK ready: $UNPINNED"
+evidence_note "patched APK=$UNPINNED"
 
 # --- 6) on the device: uninstall the same package if present ------------------
 echo "5) checking $DEV_SERIAL for $PKG ..."
@@ -143,6 +149,7 @@ fi
 echo "6) installing the patched APK via adb ..."
 if adbx install --no-incremental "$UNPINNED" || adbx install "$UNPINNED"; then
   echo "   installed $PKG (patched/debuggable) on $DEV_SERIAL."
+  evidence_checkpoint patched_installed "patched/debuggable build installed: $PKG"
 else
   echo "!! adb install failed." >&2
   exit 1
@@ -152,6 +159,11 @@ fi
 echo "7) opening $PKG ..."
 wake
 launch "$PKG"                                        # monkey LAUNCHER intent
+if evidence_active; then
+  nap_long 3
+  evidence_checkpoint app_launched "patched/debuggable build launched: $PKG"
+fi
+evidence_finalize completed "android-unpinner patched/debuggable build installed and launched (package $PKG)"
 
 reopen_loop "$PKG"
 echo "case5 (Debug Testing — android-unpinner) done on $DEV_SERIAL"

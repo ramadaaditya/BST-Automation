@@ -5,8 +5,9 @@
 #
 # The bundle carries run-scenarios.sh + lib/ + cases/ only. It deliberately does NOT
 # carry: the fridaenv venv (not portable — 414 MB of absolute paths), the frida .js
-# hooks (case 4 reads them from $HOOK_DIR on the colleague's machine), or anything
-# under extracted/ (pulled APKs).
+# hooks (case 4 reads them from $HOOK_DIR on the colleague's machine), the local module
+# .zip store (MODULE_DIR, read from bst-modules/ beside the bundle), anything
+# under extracted/ (pulled APKs), or evidence bundles (bst-recordings/, RECORD=1).
 #
 # Note: a shell bundle is convenient, not secret — the payload is plain base64 and
 # anyone holding the file can unpack it. Share it accordingly.
@@ -35,7 +36,8 @@ find "$STAGE/Automation" \( -name '*.bak' -o -name '.DS_Store' -o -name '*.apk' 
 #   ./bst-tools.sh      interactive: every choice is prompted (no arguments)
 #
 # Android needs on this Mac: adb, python3 (always); frida (case 4); android-unpinner
-# (case 5, also supplies aapt2); Android emulator + an AVD (case 8).
+# (case 5, also supplies aapt2); Android emulator + an AVD (case 8). RECORD=1 evidence
+# bundles are written under bst-recordings/; EVIDENCE_MODE=secure handles FLAG_SECURE apps.
 # On every Android test device: MT Manager installed AND logged in.
 # iOS needs a jailbroken iPhone running frida-server, a python that can `import frida`,
 # and libimobiledevice (brew install libimobiledevice ideviceinstaller).
@@ -54,6 +56,10 @@ find "$DIR/Automation/lib" "$DIR/Automation/cases" -name '*.sh' -exec chmod +x {
 # Retrieved/patched APKs must outlive the unpacked copy, which is deleted on exit.
 export EXTRACTED_DIR="${EXTRACTED_DIR:-$PWD/bst-extracted}"
 echo "APKs retrieved by cases 5/8 are kept in: $EXTRACTED_DIR"
+# RECORD=1 evidence bundles live beside the bundle.
+export RECORDINGS_DIR="${RECORDINGS_DIR:-$PWD/bst-recordings}"
+# Magisk module .zip files for cases 1-3 auto-install live beside the bundle.
+export MODULE_DIR="${MODULE_DIR:-$PWD/bst-modules}"
 # The unpacked copy lives in $TMPDIR, so the cases cannot infer where this file sits.
 # Case 4 uses this to find a folder of .js frida hooks next to the bundle.
 export BST_LAUNCH_DIR="${BST_LAUNCH_DIR:-$PWD}"

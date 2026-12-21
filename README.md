@@ -57,20 +57,47 @@ TrollFools' injection log is printed into the run output rather than put to the 
 which belongs to another process — see below.
 
 Cases 1–3 are declarative — `apply_state <modules> <enforce-denylist> <target-in-denylist>`.
-A shared engine reads the current Magisk state, changes only what differs, reboots only when
-a module actually toggled, and re-verifies afterwards. The exit code carries the verdict.
+A shared engine reads the current state from the Magisk CLI and module files, changes only
+what differs, reboots only when a module actually toggled, and re-verifies afterwards. The
+exit code carries the verdict. This does not depend on the manager UI, its resource-ids or
+its language, so it works across official Magisk, Alpha, Kitsune and renamed builds.
 
-The engine refuses to guess. It pages down the Modules list looking for both module titles,
-and if either one is not there it stops rather than reading an absent row as "switch off" —
-that reading is indistinguishable from a real one, and it is exactly case 1's target state,
-so it used to produce a PASS without having seen the module. Set `MOD_ZNEXT` / `MOD_LSPOSED`
-if your Magisk build labels them differently.
+Module state comes from `/data/adb/modules/<id>/module.prop` plus the `disable`/`remove`
+flags; DenyList state comes from `magisk --sqlite` and `magisk --denylist ls`. Modules are
+matched by id or title, with built-in aliases for Zygisk Next and LSPosed-compatible builds
+(Vector); set `MOD_ZNEXT` / `MOD_LSPOSED` to pin a differently named module.
+
+Before changing state, if either required module is not installed, the engine looks in
+`$MODULE_DIR` (default `modules/` inside `Automation/`, or `bst-modules/` beside the bundle)
+for a matching `.zip` and installs it with `magisk --install-module`. A zip matches when
+its `module.prop` `id` or `name` equals the target module (or its alias), or when its
+filename does. Keep **one `.zip` per module**; a missing match or several matches stop with
+a clear message so the wrong module is never picked. A newly installed module triggers the
+same single reboot and is verified afterwards like any other change.
+
+The engine still refuses to guess: if a required module is missing and no matching local
+zip exists, or it is marked `remove=1`, the run stops as `UNKNOWN` rather than being read as
+off — that would be case 1's target state and could produce a false PASS.
+
+After the state is verified, `RECORD=1` writes an evidence bundle to
+`recordings/<package>_case<N>_<timestamp>/` holding `video/`, `screenshots/`, `logs/`,
+`meta.json`, `report.html` and `SHA256SUMS.txt`. In `auto` mode (default) it records
+`adb shell screenrecord` in ~170s chunks and takes `screencap` screenshots at checkpoints;
+`logs/` carries logcat, device/integrity/signing snapshots and per-case tool logs, and
+`report.html` indexes everything. Cases 1–3 checkpoint the demo tour (Magisk → Modules →
+Hide My Applist for case 3 → target app); UI labels there are best-effort and do not affect
+the verdict. When an app blanks screencaps (`FLAG_SECURE`), set `EVIDENCE_MODE=secure`: it
+uses `EVIDENCE_CAMERA_CMD` (with an `{out}` placeholder) or asks you to start/stop an
+external camera, saves UI XML dumps and logs, and asks for a manual photo at each
+checkpoint. Evidence starts only after state/reboot work, and stays opt-in because
+recording itself can be detected.
 
 ## Requirements
 
 On the Mac: `adb`, `python3`, plus `frida` (case 4), `android-unpinner` (case 5, also supplies
-`aapt2`), and the Android emulator with an AVD (case 8). `uiautomator2` is installed
-automatically into a private venv on first run.
+`aapt2`), and the Android emulator with an AVD (case 8). `ffmpeg` is optional for
+secure-mode external camera capture. `uiautomator2` is installed automatically into a
+private venv on first run.
 
 On every test device: MT Manager installed and logged in. Cases 1–4 need root (Magisk);
 cases 5–8 do not.
@@ -80,6 +107,9 @@ cases 5–8 do not.
 None. The device is whatever `adb` reports — one attached phone is selected silently, and
 with several the runner lists them and asks which. No serials, names or PINs are stored
 anywhere, so there is nothing to configure and nothing to keep out of this repo.
+
+Optional: drop Magisk module `.zip` files into `modules/` (one per module) so cases 1–3 can
+auto-install Zygisk Next / LSPosed when the device does not have them yet.
 
 A locked device is asked for its PIN when the scenario starts, and asked again if the
 reboot in case 2 or 3 brings the keyguard back. It lives in that process only and is
@@ -108,11 +138,24 @@ Useful environment variables:
 | Variable | Effect |
 |----------|--------|
 | `HOOK_DIR` | folder of `.js` frida hooks for case 4 (otherwise auto-detected, then prompted) |
+| `HOOK` | case 4: `.js` filename in `HOOK_DIR` (or a full path) to skip the hook menu |
+| `SCENARIOS` | batch mode: comma-separated scenario numbers (`1,2,3`) run back to back in one process with prompt-free defaults; `SCENARIO=1` is the single-case shorthand. Unless overridden, batch exports `REBOOT=1`, `REOPEN=0`, `APK_SOURCE=auto`, `DELETE_DEVICE_COPY=0`, `ASSUME_YES=1`. With `TARGET_PKG` set, the prefix/app menu is skipped |
+| `REOPEN` | `0` skips the end-of-case `open <pkg> again?` loop (and case 4's hook-again loop) |
+| `MAGISK_PKG` | override the auto-detected Magisk manager package (official `com.topjohnwu.magisk`, Alpha `io.github.vvb2060.magisk`, Kitsune `io.github.huskydg.magisk` / `io.github.x0eg0.magisk`, or a renamed/hidden build). Detection scans those packages, then any installed package whose id contains `magisk`, and reports the variant/manager/binary version at run start |
+| `MODULE_DIR` | folder of `.zip` module files for cases 1–3 auto-install (default `modules/` in the repo, `bst-modules/` beside the bundle). Matched by module `id`/`name` from `module.prop`, or by filename; one `.zip` per module |
+| `HMA_PKG` | package launched for case 3's Hide My Applist demo step (default `com.tsng.hidemyapplist`) |
+| `RECORD` | `1` writes an Android evidence bundle (video, checkpoint screenshots/UI XML, logcat, snapshots, meta, report) under `RECORDINGS_DIR`; off by default because recording can itself be detected |
+| `RECORDINGS_DIR` | root folder for evidence bundles (default `recordings/` in the repo; `bst-recordings/` beside the bundle); gitignored |
+| `EVIDENCE_MODE` | `auto` (default: screenrecord chunks + screencap checkpoints) or `secure` (for `FLAG_SECURE` apps: external camera or manual recording, UI XML dumps, manual checkpoint photos) |
+| `EVIDENCE_CAMERA_CMD` | secure mode: external camera command with `{out}` replaced by the output path; without it secure mode asks you to start/stop recording manually |
+| `EVIDENCE_CHUNK_SECONDS` | auto-mode screenrecord chunk length in seconds (default 170, clamped 10–180) so long cases arrive as multiple parts |
+| `RECORD_BITRATE` | auto-mode screenrecord bitrate (default `4M`) |
+| `EVIDENCE_NO_PAUSE` | `1` skips secure-mode prompts (manual camera start/stop and manual photo), e.g. in batch runs; `ASSUME_YES=1` does the same |
 | `DELAY_SCALE` | UI speed multiplier for **every** case — asked after the scenario; `2` = more patient. Set it in the environment to skip the prompt |
 | `NAP_MAX` | optional cap per settle; **unset by default** — capping it makes the Magisk screens get read before they finish changing |
 | `MODE` | `spawn` (default) or `attach` for case 4 |
 | `TARGET_PREFIX` | **required** package namespace for the app list — asked until given, so no client prefix lives in the repo. The run stops if nothing matches it |
-| `MOD_ZNEXT` / `MOD_LSPOSED` | the module titles as the Modules screen shows them, for cases 1–3 |
+| `MOD_ZNEXT` / `MOD_LSPOSED` | module id or title to match for Zygisk Next / LSPosed, for cases 1–3. Built-in defaults cover `zygisksu` / `Zygisk Next` and `zygisk_lsposed` / `zygisk_vector` / `LSPosed` |
 | `SKIP_PREFLIGHT` | skip the dependency checks |
 | `TAP_RETRIES` | attempts before a required tap gives up, on **both** platforms (default 10, `NAP_SHORT` apart) |
 | `IOS_PY` | a python that can `import frida`, if the search for one misses it |
@@ -126,13 +169,14 @@ run, and relaunching is far cheaper than re-running the scenario, which would re
 the device state and may reboot. Case 4 has its own richer version of this — it replays
 the chosen frida hook without restarting the server.
 
-Retrieved and patched APKs land in `extracted/` (or `$EXTRACTED_DIR`).
+Retrieved and patched APKs land in `extracted/` (or `$EXTRACTED_DIR`). Evidence bundles land in `recordings/` (or `$RECORDINGS_DIR`), named after the package and case. Local module `.zip` files live in `modules/` (or `$MODULE_DIR`), one `.zip` per module.
 
 ## Layout
 
 ```
 run-scenarios.sh        intro + preflight, then device / scenario / target
 make-bundle.sh          packs everything into a single self-extracting bst-tools.sh
+modules/                local module .zip files for cases 1–3 auto-install (gitignored)
 
 cases/android/          the 8 Android scenarios, one script each
 cases/ios/              the 2 iOS scenarios
@@ -141,12 +185,13 @@ lib/base.sh             paths, menu + number parsing — sourced first by everyt
 lib/devices.sh          device and platform detection, for both
 lib/preflight.sh        the dependency report
 
-lib/android/common.sh   the UI layer and the Magisk state engine
+lib/android/common.sh   adb + UI layer, the Magisk CLI/files state engine, module auto-install, evidence wrappers, demo tour
 lib/android/mtmanager.sh   MT Manager helpers (cases 4, 5, 7, 8)
 lib/android/device-ready.sh   keyguard
 lib/android/emulator-extract.sh   case 8's extraction step
 lib/android/py/         uifind.py (element lookup), u2driver.py (persistent uiautomator2
-                        agent), emulator-case.py (case 8), app-info.py
+                        agent), emulator-case.py (case 8), app-info.py, evidence.py
+                        (RECORD=1 bundle, video/logcat workers, report)
 
 lib/ios/device.sh       app inventory, install/uninstall, launch, the verdicts
 lib/ios/ui.sh           the tap layer
@@ -170,18 +215,19 @@ existing snapshot, `ui_tap_fresh` dumps first, `ui_tap_when` retries and then sh
 (cases 1–3 walk screens where a control's absence is itself a state), and `ui_tap_req`
 retries and then fails loudly. Guard anything destructive with `ui_tap_req`.
 
-The settles still matter: the state readers (`ui_checked`, `read_modules`) decide from a
-snapshot, so a settle that is too short makes them read the screen the device has not
-finished leaving. Speed comes from `DELAY_SCALE`, which is a knowing trade, not from
-shortening settles behind your back.
+The settles still matter for the UI steps (installers, extraction, the demo tour): UI
+readers and taps decide from a snapshot, so a settle that is too short makes them read the
+screen the device has not finished leaving. Speed comes from `DELAY_SCALE`, which is a
+knowing trade, not from shortening settles behind your back.
 
 Elements are located by `text`, `resource-id` or `content-desc` and tapped at their own
 reported bounds, so **screen size and density need no tuning** — the few remaining
 position filters are fractions of width/height, not pixel counts. A `--near-text` lookup
 must land on that label's row, within twice its height, so it cannot silently grab a
 different row's switch. Two couplings are not solved by any of that: every match is an
-**English** UI string, and the `resource-id`s belong to Magisk, MT Manager and the system
-installer, so a non-English device or an app update can still break a flow.
+**English** UI string (the Magisk demo tour also tries the localized `Modul` label), and the
+`resource-id`s belong to MT Manager and the system installer, so a non-English device or an
+app update can still break a flow. Cases 1–3's state setup and verdict do not rely on UI ids.
 
 ### The iOS tap layer
 

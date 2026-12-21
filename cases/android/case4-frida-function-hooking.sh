@@ -128,9 +128,10 @@ pane_scroll_x() {
 choose_python_env() {
   local ans="${USE_VENV:-}"
   if [ -z "$ans" ]; then
-    # Only meaningful where a fridaenv venv exists; elsewhere frida comes from PATH.
-    if [ -f "$FRIDAENV/bin/activate" ]; then
-      read -rp "1) Are you using the Python virtual env (fridaenv)? [Y/n]: " ans
+    # Auto-detect instead of asking: use the fridaenv venv when it exists and its frida
+    # actually runs, otherwise fall back to frida on PATH.
+    if [ -f "$FRIDAENV/bin/activate" ] && "$FRIDAENV/bin/frida" --version >/dev/null 2>&1; then
+      ans=y
     else
       ans=n
     fi
@@ -388,6 +389,12 @@ bring_up_server() {
 pick_hook() {
   echo
   echo "5) Hook scripts in $HOOK_DIR"
+  if [ -n "${HOOK:-}" ]; then
+    case "$HOOK" in /*) : ;; *) HOOK="$HOOK_DIR/$HOOK" ;; esac
+    [ -f "$HOOK" ] || { echo "!! hook not found: $HOOK" >&2; exit 1; }
+    echo "   using hook (HOOK env): $(basename "$HOOK")"
+    return 0
+  fi
   local i=0 sel; HOOKS=()
   for f in "$HOOK_DIR"/*.js; do
     [ -e "$f" ] || continue
@@ -395,6 +402,11 @@ pick_hook() {
     printf "   %d) %s\n" "$i" "$(basename "$f")"
   done
   [ "$i" -gt 0 ] || { echo "   no .js hooks in $HOOK_DIR" >&2; exit 1; }
+  if [ "$i" = 1 ]; then
+    HOOK="${HOOKS[1]}"
+    echo "   using the only hook: $(basename "$HOOK")"
+    return 0
+  fi
   read -rp "hook number: " sel || sel=""
   local idx
   idx="$(pick_index "$i" "$sel")" \
@@ -409,16 +421,29 @@ run_hook() {
   # Run in the foreground instead of exec'ing, so we come back here and can offer a
   # re-run. Ctrl-C must land on frida alone: with a trap installed, bash defers the
   # signal until frida has exited rather than taking the whole scenario down with it.
+  local mode="${MODE:-spawn}" hook_name
+  hook_name="$(basename "$HOOK")"
   trap ':' INT
-  case "${MODE:-spawn}" in
-    attach) frida -D "$DEV_SERIAL" -N "$PKG" -l "$HOOK" || true;;   # attach to a running process by identifier
-    *)      frida -D "$DEV_SERIAL" -f "$PKG" -l "$HOOK" || true;;    # spawn so the hook loads before app startup checks
-  esac
+  if evidence_active; then
+    printf '\n=== %s frida %s target=%s hook=%s ===\n' \
+      "$(date '+%Y-%m-%d %H:%M:%S')" "$mode" "$PKG" "$hook_name" \
+      >> "$EVIDENCE_DIR/logs/frida_client.log"
+    case "$mode" in
+      attach) frida -D "$DEV_SERIAL" -N "$PKG" -l "$HOOK" 2>&1 | tee -a "$EVIDENCE_DIR/logs/frida_client.log" || true;;
+      *)      frida -D "$DEV_SERIAL" -f "$PKG" -l "$HOOK" 2>&1 | tee -a "$EVIDENCE_DIR/logs/frida_client.log" || true;;
+    esac
+  else
+    case "$mode" in
+      attach) frida -D "$DEV_SERIAL" -N "$PKG" -l "$HOOK" || true;;   # attach to a running process by identifier
+      *)      frida -D "$DEV_SERIAL" -f "$PKG" -l "$HOOK" || true;;    # spawn so the hook loads before app startup checks
+    esac
+  fi
   trap - INT
 }
 
 hook_again() {   # true if the tester wants another pass with the same hook
   local ans
+  if [ "${REOPEN:-}" = 0 ]; then return 1; fi
   echo
   read -rp "   hook again with $(basename "$HOOK") on $PKG? [y/N]: " ans || ans=""
   case "$ans" in y|Y|yes|YES) return 0;; *) return 1;; esac
@@ -438,8 +463,26 @@ fi
 
 FRIDA_VER="$(frida --version)"
 
+evidence_start "Case 4 — Frida Function Hooking" "$PKG"
 bring_up_server
 pick_hook
+
+if evidence_active; then
+  {
+    echo "frida_version=$FRIDA_VER"
+    echo "mode=${MODE:-spawn}"
+    echo "server_dir=$SERVER_DIR"
+    echo "server=$SERVER"
+    echo "server_pid=$(server_pid "$SERVER" 2>/dev/null || true)"
+    echo "port=$FRIDA_PORT port_pid=$(port_pid "$FRIDA_PORT" 2>/dev/null || true)"
+    echo "root=$(root_flavour)"
+    echo "frida_ps:"
+    frida-ps -D "$DEV_SERIAL" 2>&1 | head -40 || true
+  } > "$EVIDENCE_DIR/logs/frida_info.txt" 2>&1 || true
+  cp "$HOOK" "$EVIDENCE_DIR/logs/hook.js" 2>/dev/null || true
+  evidence_note "frida ${MODE:-spawn} hook=$(basename "$HOOK") target=$PKG server=$SERVER"
+  evidence_checkpoint frida_server_running "frida-server $FRIDA_VER running: $(basename "$SERVER")"
+fi
 
 # The u2 agent is only needed for the UI steps above; drop it so the device is quiet
 # while the hook runs. The EXIT trap in common.sh cleans up whatever is left.
@@ -450,7 +493,9 @@ rm -f "$UI_XML"
 # few passes (spawn re-launches the app each time), and restarting the whole case just
 # to replay one .js would mean bringing the server up again.
 while :; do
+  evidence_checkpoint before_hook "frida ${MODE:-spawn} target=$PKG hook=$(basename "$HOOK")"
   run_hook
+  evidence_checkpoint after_hook "frida detached: hook=$(basename "$HOOK")"
   hook_again || break
   if ! server_running; then
     echo "   frida-server is gone — re-run Case 4 to bring it back up." >&2
@@ -458,5 +503,6 @@ while :; do
     break
   fi
 done
+evidence_finalize completed "frida ${MODE:-spawn} hook=$(basename "$HOOK") target=$PKG"
 echo
 echo ">> case 4 finished."

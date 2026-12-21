@@ -133,6 +133,19 @@ _pf_devices() {
 # activate script, and a moved venv leaves that pointing at the old tree — so answering
 # "yes" puts a directory that does not exist on PATH and the case dies looking for frida.
 # activate writes the path single-quoted; -F keeps any regex metacharacter in it literal.
+_pf_modules() {
+  local dir="$MODULE_DIR" n=0 f base
+  if [ ! -d "$dir" ]; then
+    _pf_row "modules" "folder missing — $dir (cases 1–3 auto-install uses local .zip modules)"
+    return 0
+  fi
+  while IFS= read -r f; do
+    base="$(basename "$f" | tr '[:upper:]' '[:lower:]')"
+    case "$base" in *.zip) n=$((n + 1)) ;; esac
+  done < <(find "$dir" -maxdepth 1 -type f 2>/dev/null)
+  _pf_row "modules" "$dir ($n .zip)"
+}
+
 _pf_venv() {
   local act="$FRIDAENV/bin/activate"
   [ -f "$act" ] || return 0                     # no venv beside Automation/: nothing to check
@@ -207,6 +220,7 @@ preflight() {
   _pf_have emulator         && _pf_row "emulator" "ok"         || _pf_row "emulator" "missing — case 8 only"
   _pf_uiautomator2
   _pf_venv
+  _pf_modules
   _pf_devices
   _pf_ios
   [ -n "${HOOK_DIR:-}" ] && _pf_row "HOOK_DIR" "$HOOK_DIR" \
