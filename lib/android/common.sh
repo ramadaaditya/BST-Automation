@@ -30,6 +30,7 @@
 
 LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # .../lib/android (its python is in py/)
 . "$LIB/../base.sh"                                   # shared with iOS: BST_ROOT, FRIDAENV, pick_index, int_or
+. "$LIB/cleanup.sh"                                  # cleanup registry shared with run-scenarios.sh
 
 # Magisk module titles as shown on the Modules screen (override per device/version).
 MOD_LSPOSED="${MOD_LSPOSED:-Zygisk - LSPosed}"
@@ -944,35 +945,34 @@ apply_state() {
 # --- opt-in evidence bundle + demo tour (RECORD=1) ----------------------------
 # With RECORD=1 every case writes one bundle under $RECORDINGS_DIR:
 #   <package>_case<N>_<timestamp>/{video,screenshots,logs,meta.json,report.html,SHA256SUMS.txt}
-# Auto mode records screenrecord chunks and captures checkpoint screenshots. Secure mode
-# (EVIDENCE_MODE=secure, for FLAG_SECURE apps) uses an external camera command
-# (EVIDENCE_CAMERA_CMD with {out}) or manual start/stop, and asks for a manual photo at
-# each checkpoint while still saving UI XML and logcat. Kept opt-in because recording
-# itself can be detected; the verdict still comes from the state checks, never the tour.
+# Video is adb screenrecord chunks finalized to at least EVIDENCE_MIN_SECONDS (default 10),
+# with screencap checkpoints. Kept opt-in because recording itself can be detected; the
+# verdict still comes from the state checks, never the tour. Root/module setup is captured
+# by evidence.py at start; permissions are auto-granted and recorded by grant_app_permissions.
 RECORDINGS_DIR="${RECORDINGS_DIR:-$BST_AUTOMATION/recordings}"
 EVIDENCE_PY="$LIB/py/evidence.py"
+PERMISSIONS_PY="$LIB/py/permissions.py"
 EVIDENCE_ACTIVE=0
 EVIDENCE_DIR=""
-EVIDENCE_MODE="${EVIDENCE_MODE:-auto}"
+AUTO_GRANT="${AUTO_GRANT:-1}"
 
 evidence_active() { [ "${EVIDENCE_ACTIVE:-0}" = 1 ]; }
 
 evidence_start() {
   if evidence_active; then return 0; fi
   [ "${RECORD:-0}" = 1 ] || return 0
-  local scenario="${1:-${CASE_NAME:-case}}" pkg="${2:-${TARGET_PKG:-}}" mode="${EVIDENCE_MODE:-auto}" dir
+  local scenario="${1:-${CASE_NAME:-case}}" pkg="${2:-${TARGET_PKG:-}}" dir
   local case_name="${CASE_NAME:-$(basename "${0:-case}")}"
-  case "$mode" in auto|secure) ;; *) echo "  WARN: EVIDENCE_MODE='$mode' is not auto or secure — using auto" >&2; mode=auto ;; esac
   mkdir -p "$RECORDINGS_DIR" 2>/dev/null || { echo "  WARN: cannot create $RECORDINGS_DIR — evidence off" >&2; return 0; }
-  if ! dir="$(python3 "$EVIDENCE_PY" start --scenario "$scenario" --case "$case_name" --package "$pkg" --serial "${DEV_SERIAL:-}" --mode "$mode" --base-dir "$RECORDINGS_DIR")"; then
+  if ! dir="$(python3 "$EVIDENCE_PY" start --scenario "$scenario" --case "$case_name" --package "$pkg" --serial "${DEV_SERIAL:-}" --base-dir "$RECORDINGS_DIR")"; then
     echo "  WARN: evidence could not start — continuing without it." >&2
     return 0
   fi
   dir="$(printf '%s\n' "$dir" | tail -n1 | tr -d '\r')"
   [ -n "$dir" ] || { echo "  WARN: evidence returned no directory — continuing without it." >&2; return 0; }
-  EVIDENCE_DIR="$dir"; EVIDENCE_MODE="$mode"; EVIDENCE_ACTIVE=1
-  export EVIDENCE_DIR EVIDENCE_MODE
-  echo "  evidence: on ($mode) -> $EVIDENCE_DIR"
+  EVIDENCE_DIR="$dir"; EVIDENCE_ACTIVE=1
+  export EVIDENCE_DIR
+  echo "  evidence: on -> $EVIDENCE_DIR"
   return 0
 }
 
@@ -1016,6 +1016,89 @@ evidence_capture_magisk_state() {
   return 0
 }
 
+# evidence_target_state <modules ON/OFF> <enforce ON/OFF> <target-in-denylist ON/OFF>
+# Records the expected state for cases 1-3 so the report can compare it with rootstate.
+evidence_target_state() {
+  evidence_active || return 0
+  python3 "$EVIDENCE_PY" target-state "$EVIDENCE_DIR" \
+    --modules "${1:-}" --enforce "${2:-}" --target-in-denylist "${3:-}" \
+    || echo "  WARN: evidence target-state failed" >&2
+  return 0
+}
+
+# evidence_setup key=value [key=value ...] : case-specific setup shown in the report.
+evidence_setup() {
+  evidence_active || return 0
+  [ "$#" -gt 0 ] || return 0
+  local args=() item
+  for item in "$@"; do args+=(--field "$item"); done
+  python3 "$EVIDENCE_PY" setup "$EVIDENCE_DIR" "${args[@]}" \
+    || echo "  WARN: evidence setup failed" >&2
+  return 0
+}
+
+# Auto-grant the target app's runtime permissions (and special appops) before launch.
+# Records what was granted in the bundle when RECORD=1; AUTO_GRANT=0 inspects without
+# granting. Never fails the scenario.
+grant_app_permissions() {
+  local pkg="${1:-${TARGET_PKG:-}}"
+  [ -n "$pkg" ] || return 0
+  [ -n "${DEV_SERIAL:-}" ] || return 0
+  if evidence_active; then
+    python3 "$PERMISSIONS_PY" grant "$DEV_SERIAL" "$pkg" --evidence-dir "$EVIDENCE_DIR" \
+      || echo "  WARN: permission grant helper failed (continuing)" >&2
+  else
+    python3 "$PERMISSIONS_PY" grant "$DEV_SERIAL" "$pkg" \
+      || echo "  WARN: permission grant helper failed (continuing)" >&2
+  fi
+  return 0
+}
+
+# Dismiss any permission-controller or Location Accuracy prompt still on screen after a launch.
+dismiss_permission_dialogs() {
+  local pkg="${1:-${TARGET_PKG:-}}"
+  [ -n "${DEV_SERIAL:-}" ] || return 0
+  if evidence_active; then
+    python3 "$PERMISSIONS_PY" dismiss "$DEV_SERIAL" "$pkg" --evidence-dir "$EVIDENCE_DIR" || true
+  else
+    python3 "$PERMISSIONS_PY" dismiss "$DEV_SERIAL" "$pkg" || true
+  fi
+  return 0
+}
+
+# Start screenrecord on demand. Called on the home screen right before opening the target
+# so the recording includes the home screen, splash screen and any startup crash.
+evidence_video_start() {
+  evidence_active || return 0
+  python3 "$EVIDENCE_PY" video-start "$EVIDENCE_DIR" \
+    || echo "  WARN: evidence video-start failed" >&2
+  return 0
+}
+
+evidence_launch_mark() {
+  evidence_active || return 0
+  python3 "$EVIDENCE_PY" launch-mark "$EVIDENCE_DIR" \
+    || echo "  WARN: evidence launch-mark failed" >&2
+  return 0
+}
+
+# launch_target_evidence <pkg> : with recording active, wake to the home screen, start
+# screenrecord, then open the app by package name. Never waits for foreground, so a
+# crash or splash screen stays in the evidence.
+launch_target_evidence() {
+  local pkg="${1:-}"
+  [ -n "$pkg" ] || return 0
+  if evidence_active; then
+    wake
+    home
+    nap "$NAP_SHORT"
+    evidence_video_start
+  fi
+  launch "$pkg"
+  evidence_launch_mark
+  return 0
+}
+
 evidence_finalize() {
   local outcome="${1:-completed}" detail="${2:-}"
   evidence_active || return 0
@@ -1048,12 +1131,24 @@ _bst_cleanup() {
       evidence_finalize failed "case exited early (rc=$rc)" || true
     fi
   fi
+  # A standalone case owns its cleanup registry; the runner cleans its own after every
+  # selected case and reopen loop has finished, so a runner-owned file is left alone.
+  if [ "${BST_CLEANUP_STANDALONE:-0}" = 1 ]; then
+    bst_cleanup_installed "${BST_CLEANUP_FILE:-}" || true
+    bst_cleanup_forget "${BST_CLEANUP_FILE:-}" || true
+  fi
   exit "$rc"
 }
 
 # demo_tour <with-hma>: opens Magisk -> Modules -> HMA app when wanted -> target.
 magisk_demo_tour() {
   local with_hma="${1:-0}"
+  if evidence_active; then
+    wake
+    home
+    nap "$NAP_SHORT"
+    evidence_video_start
+  fi
   if open_magisk_modules; then
     nap_long 2
     evidence_checkpoint magisk_modules "Magisk -> Modules"
@@ -1070,8 +1165,10 @@ magisk_demo_tour() {
   fi
   if [ -n "${TARGET_PKG:-}" ]; then
     echo "opening target app: $TARGET_PKG"
-    launch "$TARGET_PKG"
+    grant_app_permissions "$TARGET_PKG"
+    launch_target_evidence "$TARGET_PKG"
     nap_long 3
+    dismiss_permission_dialogs "$TARGET_PKG"
     evidence_checkpoint target_launched "target app launched: $TARGET_PKG"
   fi
 }
@@ -1107,7 +1204,10 @@ reopen_loop() {
       y|Y|yes|YES) ;;
       *) return 0 ;;
     esac
-    home; nap "$NAP_SHORT"; launch "$pkg"
+    home; nap "$NAP_SHORT"
+    if [ "$pkg" = "${TARGET_PKG:-}" ]; then grant_app_permissions "$pkg"; fi
+    launch "$pkg"; nap "$NAP_SHORT"
+    dismiss_permission_dialogs "$pkg"
     echo "  launched $pkg"
   done
 }
@@ -1115,7 +1215,12 @@ reopen_loop() {
 # open_target : go home, then launch the target app (final step of every case)
 open_target() {
   home
-  if [ -n "${TARGET_PKG:-}" ]; then echo "opening target app: $TARGET_PKG"; launch "$TARGET_PKG"; fi
+  if [ -n "${TARGET_PKG:-}" ]; then
+    echo "opening target app: $TARGET_PKG"
+    grant_app_permissions "$TARGET_PKG"
+    launch_target_evidence "$TARGET_PKG"; nap "$NAP_SHORT"
+    dismiss_permission_dialogs "$TARGET_PKG"
+  fi
 }
 
 # VERIFY_RC starts at 1 (FAIL) so a case that never verified cannot report a false PASS.

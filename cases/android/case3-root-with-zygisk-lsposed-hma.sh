@@ -12,6 +12,7 @@ detect_size
 
 apply_state ON ON ON "$TARGET_PKG"
 evidence_start "Case 3 — Root with Zygisk LSPosed HMA"
+evidence_target_state ON ON ON
 recorded_demo_open_target 1
 evidence_finalize_verdict
 echo "case3 (Root with Zygisk LSPosed HMA) done on $DEV_SERIAL"

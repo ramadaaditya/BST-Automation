@@ -3,10 +3,12 @@
 
 Enabled by RECORD=1. Layout:
     <RECORDINGS_DIR>/<package>_case<N>_<timestamp>/
-        video/         screenrecord parts (auto) or camera.mp4 (secure)
-        screenshots/   NN_label.png (auto) or manual NN_label.jpg (secure)
-        logs/          logcat, device/integrity/signing snapshots, tool logs, UI XML
-        meta.json      scenario, device, checkpoints, outcome, notes
+        video/         screenrecord parts (started from the home screen before the target
+                       is opened by package name, finalized after EVIDENCE_MIN_SECONDS /
+                       EVIDENCE_POST_LAUNCH_SECONDS)
+        screenshots/   NN_label.png checkpoint captures
+        logs/          logcat, device/integrity/signing/root snapshots, tool logs
+        meta.json      scenario, device, root/module setup, permissions, checkpoints, outcome, notes
         report.html    self-contained index over the bundle
         SHA256SUMS.txt hashes of every evidence file
 """
@@ -41,29 +43,6 @@ IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
 
 def now():
     return dt.datetime.now().isoformat(timespec="seconds")
-
-
-def _env_flag(name):
-    return os.environ.get(name, "").strip().lower() in ("1", "y", "yes", "true")
-
-
-def _pause_enabled():
-    if os.environ.get("EVIDENCE_PAUSE", "").strip().lower() in ("0", "n", "no", "false"):
-        return False
-    if _env_flag("EVIDENCE_NO_PAUSE"):
-        return False
-    if _env_flag("ASSUME_YES"):
-        return False
-    return True
-
-
-def _prompt(message):
-    sys.stderr.write(message)
-    sys.stderr.flush()
-    try:
-        sys.stdin.readline()
-    except (OSError, UnicodeError):
-        pass
 
 
 def _adb_cmd(serial, *args):
@@ -158,18 +137,86 @@ def _unique_dir(base, prefix):
     return candidate
 
 
+def _mp4_duration(path):
+    """Duration in seconds from an MP4's moov/mvhd (0.0 when invalid/absent)."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return 0.0
+
+    def boxes(buffer, start, end):
+        pos = start
+        while pos + 8 <= end:
+            size = int.from_bytes(buffer[pos:pos + 4], "big")
+            kind = buffer[pos + 4:pos + 8]
+            header = 8
+            if size == 1:
+                if pos + 16 > end:
+                    break
+                size = int.from_bytes(buffer[pos + 8:pos + 16], "big")
+                header = 16
+            elif size == 0:
+                size = end - pos
+            if size < header or pos + size > end:
+                break
+            yield kind, pos + header, pos + size
+            pos += size
+
+    for kind, start, end in boxes(data, 0, len(data)):
+        if kind != b"moov":
+            continue
+        for inner, bstart, bend in boxes(data, start, end):
+            if inner != b"mvhd":
+                continue
+            body = data[bstart:bend]
+            if len(body) < 20:
+                return 0.0
+            if body[0] == 1:
+                if len(body) < 32:
+                    return 0.0
+                timescale = int.from_bytes(body[20:24], "big")
+                duration = int.from_bytes(body[24:32], "big")
+            else:
+                timescale = int.from_bytes(body[12:16], "big")
+                duration = int.from_bytes(body[16:20], "big")
+            return duration / timescale if timescale else 0.0
+    return 0.0
+
+
+def _capture_fallback_frame(serial, path):
+    """Capture one PNG screen frame for the static-screen video fallback."""
+    tmp = path.with_name(path.name + ".part")
+    try:
+        with open(tmp, "wb") as stream:
+            result = subprocess.run(
+                _adb_cmd(serial, "exec-out", "screencap", "-p"),
+                stdout=stream, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                timeout=20,
+            )
+        if result.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 32:
+            with tmp.open("rb") as stream:
+                if stream.read(8) == b"\x89PNG\r\n\x1a\n":
+                    tmp.replace(path)
+                    return True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        tmp.unlink()
+    except OSError:
+        pass
+    return False
+
+
 class Evidence:
     def __init__(self, scenario="", case="", package="", version="", serial="",
-                 mode="auto", base_dir=None, dir_path=None):
+                 base_dir=None, dir_path=None):
         self.scenario = scenario
         self.case = case
         self.package = package or ""
         self.serial = serial or ""
         self.version = version or ""
-        self.mode = mode if mode in ("auto", "secure") else "auto"
         self.base_dir = Path(base_dir) if base_dir else Path(
             os.environ.get("RECORDINGS_DIR") or DEFAULT_RECORDINGS)
-        self.pause = _pause_enabled()
         self.meta = {}
         self.dir = Path(dir_path) if dir_path else None
         if self.dir:
@@ -192,7 +239,6 @@ class Evidence:
             package=app.get("package", ""),
             version=app.get("version", ""),
             serial=meta.get("serial", ""),
-            mode=meta.get("mode", "auto"),
             dir_path=directory,
         )
         ev.meta = meta
@@ -220,7 +266,6 @@ class Evidence:
             "role": "android",
             "serial": self.serial,
             "model": model or self.serial,
-            "mode": self.mode,
             "app": {"package": self.package, "name": self.package, "version": self.version},
             "started": now(),
             "ended": "",
@@ -228,12 +273,61 @@ class Evidence:
             "detail": "",
             "checkpoints": [],
             "notes": [],
+            "video_scope": "home-launch",
         }
         self._write_meta()
         self._capture_initial_logs()
+        self._capture_root_state()
         self._start_logcat()
-        self._start_video()
         return self.dir
+
+    def _capture_root_state(self):
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from rootstate import collect_root_state, render_root_state
+            state = collect_root_state(self.serial, self.package)
+        except Exception as error:
+            state = {
+                "collected": now(), "type": "unknown", "variant": "unknown",
+                "error": str(error), "modules": [], "required_modules": {},
+                "modules_state": "UNKNOWN",
+            }
+        self.meta["root"] = state
+        self._write_meta()
+        self.save_text("root_state.json", json.dumps(state, indent=2, ensure_ascii=False) + "\n")
+        self.save_text("root_state.txt", render_root_state(state))
+
+    def record_permissions(self, record):
+        if not self.meta or not isinstance(record, dict):
+            return
+        self.meta.setdefault("permissions", []).append(record)
+        self._write_meta()
+
+    def set_expected(self, modules="", enforce_denylist="", target_in_denylist=""):
+        if not self.meta:
+            return
+        def flag(value):
+            value = (value or "").strip().upper()
+            if value in ("ON", "1", "YES", "TRUE", "ENFORCE"):
+                return "ON"
+            if value in ("OFF", "0", "NO", "FALSE"):
+                return "OFF"
+            return value or "UNKNOWN"
+        self.meta["expected"] = {
+            "modules": flag(modules),
+            "enforce_denylist": flag(enforce_denylist),
+            "target_in_denylist": flag(target_in_denylist),
+        }
+        self._write_meta()
+
+    def set_setup(self, fields):
+        if not self.meta or not fields:
+            return
+        setup = self.meta.setdefault("setup", {})
+        for key, value in fields.items():
+            if key:
+                setup[str(key)] = "" if value is None else str(value)
+        self._write_meta()
 
     def _app_version(self):
         dump = _adb_shell(self.serial, f"dumpsys package {shlex.quote(self.package)}", timeout=30)
@@ -313,12 +407,48 @@ class Evidence:
         except OSError as error:
             sys.stderr.write(f"  WARN: logcat could not start: {error}\n")
 
-    def _start_video(self):
-        if self.mode == "secure":
-            self._start_camera()
+    def start_video(self):
+        """Start screenrecord on demand (called on the home screen before launch).
+
+        Idempotent: repeated calls after the worker has started do nothing. The target is
+        opened by package name only after this returns, so the splash screen and any
+        startup crash are inside the recording.
+        """
+        if not self.dir or not self.meta:
+            return False
+        if not self.runtime.is_dir():
+            try:
+                self.runtime.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                return False
+        started_file = self.runtime / "video_started"
+        if started_file.is_file() or (self.runtime / "recording.pid").is_file():
+            return False
+        self._start_video()
+        if started_file.is_file():
+            self.meta["video_started"] = now()
+            self._write_meta()
+            return True
+        return False
+
+    def mark_launch(self):
+        """Record when the target launch was requested, for the post-launch hold."""
+        if not self.dir:
             return
+        try:
+            if not self.runtime.is_dir():
+                self.runtime.mkdir(parents=True, exist_ok=True)
+            (self.runtime / "launch_marker").write_text(f"{time.time():.3f}")
+        except OSError:
+            pass
+
+    def _start_video(self):
         if not self.serial:
             return
+        try:
+            (self.runtime / "video_started").write_text(f"{time.time():.3f}")
+        except OSError:
+            pass
         bitrate = os.environ.get("RECORD_BITRATE", "4M") or "4M"
         try:
             chunk = int(os.environ.get("EVIDENCE_CHUNK_SECONDS", "170") or 170)
@@ -349,30 +479,6 @@ class Evidence:
             time.sleep(0.2)
         sys.stderr.write("  WARN: adb screenrecord did not start (continuing with logs/screenshots)\n")
 
-    def _start_camera(self):
-        command = os.environ.get("EVIDENCE_CAMERA_CMD", "").strip()
-        if not command:
-            (self.runtime / "manual_camera").write_text("1")
-            sys.stderr.write(
-                f"\n>>> Start recording video manually for '{self.scenario}', then press Enter...\n")
-            if self.pause:
-                _prompt("    Press Enter when recording has started... ")
-            return
-        output_path = self.vid_dir / "camera.mp4"
-        expanded = command.replace("{out}", str(output_path))
-        try:
-            args = shlex.split(expanded)
-            log = open(self.log_dir / "ffmpeg.log", "w", encoding="utf-8")
-            proc = subprocess.Popen(
-                args, stdout=subprocess.DEVNULL, stderr=log, stdin=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            log.close()
-            (self.runtime / "camera.pid").write_text(str(proc.pid))
-            time.sleep(1)
-        except (OSError, ValueError) as error:
-            sys.stderr.write(f"  WARN: external camera command could not start: {error}\n")
-
     def save_text(self, name, text):
         if not self.dir:
             return
@@ -402,42 +508,17 @@ class Evidence:
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _save_ui_dump(self, path):
-        if not self.serial:
-            path.write_text("", encoding="utf-8")
-            return
-        remote = f"/sdcard/bst-evidence-ui-{os.getpid()}.xml"
-        _adb_shell(self.serial, f"rm -f {shlex.quote(remote)}", timeout=10)
-        result = _adb_run(self.serial, ["shell", f"uiautomator dump {shlex.quote(remote)}"], timeout=30)
-        raw = _adb_run(self.serial, ["shell", f"cat {shlex.quote(remote)}"], timeout=30)
-        _adb_shell(self.serial, f"rm -f {shlex.quote(remote)}", timeout=10)
-        text = raw.stdout if raw and raw.returncode == 0 else ""
-        if not text.strip() and result:
-            text = (result.stdout or result.stderr or "").strip()
-        path.write_text(text or "", encoding="utf-8")
-
     def checkpoint(self, label, note=""):
         if not self.dir or not self.meta:
             return
         index = len(self.meta.get("checkpoints", [])) + 1
         safe_label = _safe_name(label, "checkpoint")
         name = f"{index:02d}_{safe_label}"
-        manual = self.mode == "secure"
-        if manual:
-            self._save_ui_dump(self.log_dir / f"{name}_ui.xml")
-            photo = self.shot_dir / f"{name}.jpg"
-            sys.stderr.write(
-                f"\n>>> [MANUAL PHOTO] {self.scenario} :: {name}\n"
-                f"    Take a photo of the screen, save it as: {photo}\n")
-            sys.stderr.flush()
-            if self.pause:
-                _prompt("    Press Enter after taking the photo... ")
-        else:
-            shot = self.shot_dir / f"{name}.png"
-            if not self._screencap(shot):
-                sys.stderr.write(f"  WARN: screenshot failed at checkpoint {name}\n")
+        shot = self.shot_dir / f"{name}.png"
+        if not self._screencap(shot):
+            sys.stderr.write(f"  WARN: screenshot failed at checkpoint {name}\n")
         self.meta.setdefault("checkpoints", []).append({
-            "name": name, "label": label, "time": now(), "note": note, "manual": manual,
+            "name": name, "label": label, "time": now(), "note": note,
         })
         self._write_meta()
 
@@ -473,20 +554,6 @@ class Evidence:
                     cleanup += f" {shlex.quote(dev_pidfile)}"
                 _adb_shell(self.serial, cleanup, timeout=15)
 
-    def _stop_camera(self):
-        if not self.runtime.is_dir():
-            return
-        camera_pid = _read_pid(self.runtime / "camera.pid")
-        if camera_pid:
-            _terminate(camera_pid, signal.SIGINT, 15)
-            return
-        if (self.runtime / "manual_camera").is_file():
-            sys.stderr.write(
-                f"\n>>> Stop recording video manually for '{self.scenario}', then press Enter...\n")
-            sys.stderr.flush()
-            if self.pause:
-                _prompt("    Press Enter after stopping the recording... ")
-
     def _stop_logcat(self):
         if not self.runtime.is_dir():
             return
@@ -496,22 +563,150 @@ class Evidence:
             time.sleep(0.2)
 
     def _stop_video(self):
-        if self.mode == "secure":
-            self._stop_camera()
-        else:
-            self._stop_auto_video()
+        self._stop_auto_video()
+
+    def _ensure_video(self):
+        """Rebuild a zero-duration/too-short screenrecord file from fallback screenshots.
+
+        Some devices stop delivering frames to SurfaceFlinger's virtual display while the
+        screen is static, yielding a playable-looking MP4 with a 0s/1-frame track. The
+        worker captures periodic frames during recording; when ffmpeg is available this
+        encodes them into a valid video of the required length.
+        """
+        if not self.dir or not self.vid_dir.is_dir():
+            return
+        parts = sorted(self.vid_dir.glob("*.mp4"))
+        total = sum(_mp4_duration(part) for part in parts)
+        minimum = self._min_video_seconds()
+        need = minimum if minimum > 0 else 1.0
+        if total >= need:
+            return
+        fallback_dir = self.runtime / "fallback"
+        frames = sorted(fallback_dir.glob("frame_*.png")) if fallback_dir.is_dir() else []
+        reason = f"screenrecord duration {total:.2f}s below {need:.1f}s"
+        if not frames:
+            if parts:
+                msg = f"video: {reason}; no fallback frames captured"
+                print(f"  WARN: {msg}", file=sys.stderr)
+                self.meta["video_fallback"] = {"applied": False, "reason": reason}
+                self._write_meta()
+            return
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            msg = f"{reason}; fallback needs ffmpeg on PATH"
+            print(f"  WARN: video: {msg}", file=sys.stderr)
+            self.meta["video_fallback"] = {"applied": False, "reason": msg, "frames": len(frames)}
+            self._write_meta()
+            return
+        target = max(need + 1.0, 1.0)
+        pad = max(0.5, target - len(frames))
+        tmp = self.vid_dir / ".fallback.mp4"
+        command = [
+            ffmpeg, "-y", "-loglevel", "error", "-framerate", "1",
+            "-i", str(fallback_dir / "frame_%04d.png"),
+            "-vf", (f"scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p,fps=30,"
+                    f"tpad=stop_mode=clone:stop_duration={pad:.1f}"),
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-movflags", "+faststart", str(tmp),
+        ]
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=120,
+                                    stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as error:
+            result = None
+            print(f"  WARN: fallback video encode failed: {error}", file=sys.stderr)
+        duration = _mp4_duration(tmp) if tmp.is_file() else 0.0
+        if result is None or result.returncode != 0 or duration < need:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            detail = (result.stderr or "").strip() if result else "ffmpeg could not run"
+            msg = f"{reason}; fallback encode failed ({detail[:160]})"
+            print(f"  WARN: video: {msg}", file=sys.stderr)
+            self.meta["video_fallback"] = {
+                "applied": False, "reason": msg, "frames": len(frames),
+                "target": round(target, 2), "duration": round(duration, 2),
+            }
+            self._write_meta()
+            return
+        for part in parts:
+            try:
+                part.unlink()
+            except OSError:
+                pass
+        final = self.vid_dir / "part01.mp4"
+        tmp.replace(final)
+        self.meta["video_fallback"] = {
+            "applied": True, "reason": reason, "frames": len(frames),
+            "duration": round(duration, 2), "source": "periodic screencap + ffmpeg",
+        }
+        self.note(f"video: {reason}; rebuilt from {len(frames)} screen captures "
+                  f"with ffmpeg ({duration:.1f}s)")
+        print(f"  evidence: {reason}; rebuilt fallback video from {len(frames)} "
+              f"screenshots ({duration:.1f}s)")
+        self._write_meta()
+
+    @staticmethod
+    def _min_video_seconds():
+        try:
+            value = float(os.environ.get("EVIDENCE_MIN_SECONDS", "10") or 10)
+        except ValueError:
+            value = 10.0
+        return max(0.0, min(value, 300.0))
+
+    def _hold_min_video(self):
+        minimum = self._min_video_seconds()
+        if minimum <= 0 or not self.serial or not self.runtime.is_dir():
+            return
+        parts_file = self.runtime / "parts.txt"
+        started_file = self.runtime / "video_started"
+        if not started_file.is_file() or not parts_file.is_file() or not parts_file.read_text(encoding="utf-8").strip():
+            return
+        try:
+            started = float(started_file.read_text().strip())
+        except (OSError, ValueError):
+            return
+        remaining = minimum + 1.0 - (time.time() - started)
+        if remaining > 0:
+            print(f"  evidence: holding {remaining:.1f}s so the video reaches at least {minimum:.0f}s")
+            time.sleep(remaining)
+
+    @staticmethod
+    def _post_launch_seconds():
+        try:
+            value = float(os.environ.get("EVIDENCE_POST_LAUNCH_SECONDS", "8") or 8)
+        except ValueError:
+            value = 8.0
+        return max(0.0, min(value, 300.0))
+
+    def _hold_post_launch(self):
+        minimum = self._post_launch_seconds()
+        if minimum <= 0 or not self.serial or not self.runtime.is_dir():
+            return
+        if not (self.runtime / "video_started").is_file():
+            return
+        marker = self.runtime / "launch_marker"
+        if not marker.is_file():
+            return
+        try:
+            started = float(marker.read_text().strip())
+        except (OSError, ValueError):
+            return
+        remaining = minimum - (time.time() - started)
+        if remaining > 0:
+            print(f"  evidence: holding {remaining:.1f}s after app launch (post-launch {minimum:.0f}s)")
+            time.sleep(remaining)
 
     def finalize(self, outcome, detail=""):
         if not self.dir or not self.meta:
             return
         if self.meta.get("ended") and self.meta.get("outcome") != "running":
             return
+        self._hold_min_video()
+        self._hold_post_launch()
         self._stop_video()
-        if self.mode == "secure":
-            try:
-                self._save_ui_dump(self.log_dir / "final_ui.xml")
-            except OSError:
-                pass
+        self._ensure_video()
         self._stop_logcat()
         if self.serial:
             self.save_text("signing_after.txt", self._signing_report())
@@ -557,47 +752,221 @@ class Evidence:
         vids = sorted((run / "video").glob("*.mp4"))
         shots = sorted((run / "screenshots").glob("*.*"))
         images = [x for x in shots if x.suffix.lower() in IMAGE_SUFFIXES]
-        missing = [
-            c["name"] for c in meta.get("checkpoints", [])
-            if c.get("manual") and not any((run / "screenshots").glob(c["name"] + ".*"))
-        ]
         logs = sorted((run / "logs").glob("*"))
 
         def rel_url(*parts):
             return "/".join(quote(str(part)) for part in parts)
 
+        def esc(value):
+            return html.escape("" if value is None else str(value))
+
+        def rows(items):
+            return "".join(
+                "<tr>" + "".join(f"<td>{esc(cell)}</td>" for cell in item) + "</tr>"
+                for item in items
+            )
+
+        def yes_no(value):
+            if value is True:
+                return "yes"
+            if value is False:
+                return "no"
+            return "unknown"
+
         video_html = "".join(
             f"<video controls width=420 src='{rel_url('video', v.name)}'></video> "
             for v in vids
         ) or "<i>no video</i>"
+        scope_text = {
+            "home-launch": "home-to-launch (screenrecord starts on the home screen before the target is opened by package name)",
+            "full": "full (screenrecord starts with the evidence bundle)",
+        }.get(meta.get("video_scope", ""), meta.get("video_scope", ""))
+        video_meta = f"<p><small>Video scope: {esc(scope_text)}"
+        if meta.get("video_started"):
+            video_meta += f" · started {esc(meta.get('video_started'))}"
+        video_meta += "</small></p>"
+        fallback = meta.get("video_fallback") or {}
+        if fallback:
+            if fallback.get("applied"):
+                video_meta += (
+                    "<p><small>Static-screen fallback applied: "
+                    f"{esc(fallback.get('reason', ''))}; rebuilt from "
+                    f"{esc(fallback.get('frames', 0))} screen captures "
+                    f"({esc(fallback.get('duration', ''))}s).</small></p>"
+                )
+            else:
+                video_meta += (
+                    "<p><small>Video fallback not applied: "
+                    f"{esc(fallback.get('reason', ''))}</small></p>"
+                )
         shots_html = "".join(
             f"<a href='{rel_url('screenshots', s.name)}'>"
             f"<img height=180 src='{rel_url('screenshots', s.name)}' alt='{html.escape(s.name)}'></a> "
             for s in images
         ) or "<i>no screenshots</i>"
         logs_html = " · ".join(
-            f"<a href='{rel_url('logs', x.name)}'>{html.escape(x.name)}</a>" for x in logs
+            f"<a href='{rel_url('logs', x.name)}'>{esc(x.name)}</a>" for x in logs
         ) or "<i>no logs</i>"
         notes_html = "<br>".join(
-            f"[{html.escape(n.get('time', ''))}] {html.escape(n.get('text', ''))}"
+            f"[{esc(n.get('time', ''))}] {esc(n.get('text', ''))}"
             for n in meta.get("notes", [])
         )
-        checkpoint_rows = "".join(
-            f"<tr><td>{html.escape(c.get('name', ''))}</td><td>{html.escape(c.get('time', ''))}</td>"
-            f"<td>{html.escape(c.get('note', ''))}</td></tr>"
+        checkpoint_rows = rows([
+            (c.get("name", ""), c.get("time", ""), c.get("note", ""))
             for c in meta.get("checkpoints", [])
+        ])
+
+        root = meta.get("root") or {}
+        root_lines = []
+        if root:
+            root_lines.append(("Root type", f"{root.get('type', 'unknown')} / {root.get('variant', 'unknown')}"))
+            su = root.get("su") or {}
+            if su:
+                root_lines.append(("su", f"{yes_no(su.get('available'))}" + (f" ({su.get('id', '')})" if su.get("id") else "")))
+            magisk = root.get("magisk") or {}
+            if magisk.get("installed"):
+                root_lines.append(("Magisk manager", f"{magisk.get('manager_package') or '<hidden>'} ({magisk.get('manager_version_name') or '?'} / {magisk.get('manager_version_code') or '?'})"))
+                root_lines.append(("Magisk binary", f"{magisk.get('binary') or '?'} (code {magisk.get('version_code') or '?'})"))
+            kernelsu = root.get("kernelsu") or {}
+            if kernelsu.get("detected"):
+                root_lines.append(("KernelSU", f"{kernelsu.get('manager_package') or kernelsu.get('version') or 'detected'}"))
+            apatch = root.get("apatch") or {}
+            if apatch.get("detected"):
+                root_lines.append(("APatch", f"{apatch.get('manager_package') or apatch.get('version') or 'detected'}"))
+            emulator = root.get("emulator") or {}
+            if emulator:
+                root_lines.append(("Emulator", yes_no(emulator.get("is_emulator"))))
+            denylist = root.get("denylist") or {}
+            if denylist:
+                root_lines.append(("DenyList enforce", denylist.get("enforce", "UNKNOWN")))
+                pkgs = denylist.get("packages") or []
+                root_lines.append(("DenyList packages", f"{len(pkgs)}" + (f" ({', '.join(pkgs[:12])}{', ...' if len(pkgs) > 12 else ''})" if pkgs else "")))
+                if root.get("target"):
+                    root_lines.append(("Target in denylist", yes_no(denylist.get("target_in_denylist"))))
+            for name, info in (root.get("required_modules") or {}).items():
+                state = "not found"
+                if info.get("found"):
+                    state = f"found ({info.get('id', '')}) — {'enabled' if info.get('enabled') else 'disabled/removed'}"
+                root_lines.append((f"Required: {name}", state))
+        root_table = "".join(
+            f"<tr><th>{esc(k)}</th><td>{esc(v)}</td></tr>" for k, v in root_lines
+        ) or "<tr><td><i>root state not recorded</i></td></tr>"
+        modules = root.get("modules") or []
+        modules_html = ""
+        if modules:
+            modules_html = (
+                "<p><b>Installed modules</b></p><table><tr><th>id</th><th>name</th>"
+                "<th>version</th><th>state</th></tr>" + rows([
+                    (m.get("id", ""), m.get("name", ""), m.get("version", ""), m.get("state", ""))
+                    for m in modules
+                ]) + "</table>"
+            )
+        expected = meta.get("expected") or {}
+        expected_html = ""
+        if expected:
+            target_flag = (root.get("denylist") or {}).get("target_in_denylist")
+            observed = {
+                "modules": root.get("modules_state", "UNKNOWN"),
+                "enforce_denylist": (root.get("denylist") or {}).get("enforce", "UNKNOWN"),
+                "target_in_denylist": "ON" if target_flag is True else ("OFF" if target_flag is False else "UNKNOWN"),
+            }
+            wanted = {
+                "modules": expected.get("modules", "UNKNOWN"),
+                "enforce_denylist": expected.get("enforce_denylist", "UNKNOWN"),
+                "target_in_denylist": expected.get("target_in_denylist", "UNKNOWN"),
+            }
+            labels = [
+                ("modules", "Zygisk Next + LSPosed"),
+                ("enforce_denylist", "Enforce DenyList"),
+                ("target_in_denylist", "Target in DenyList"),
+            ]
+            expected_html = (
+                "<p><b>Expected vs observed</b></p><table><tr><th>Rule</th><th>Expected</th>"
+                "<th>Observed</th></tr>" + rows([
+                    (label, wanted[key], observed[key]) for key, label in labels
+                ]) + "</table>"
+            )
+        root_section = (
+            f"<section><h3>Root &amp; Module Setup</h3><table>{root_table}</table>"
+            f"{modules_html}{expected_html}</section>"
         )
-        warn = (
-            f"<p style='color:#c62828'>Manual photos missing for: {html.escape(', '.join(missing))}</p>"
-            if missing else ""
-        )
+
+        perms = meta.get("permissions") or []
+        perms_html = ""
+        if perms:
+            blocks = []
+            for record in perms:
+                kind = record.get("kind", "grant")
+                pkg = record.get("package", "")
+                if kind == "dialog":
+                    taps = record.get("taps") or []
+                    tap_text = ", ".join(
+                        f"{t.get('label') or t.get('resource_id') or 'button'}"
+                        + (" [location prompt allowed]" if t.get("dialog") == "location_accuracy" else "")
+                        for t in taps
+                    ) or "none"
+                    blocks.append(
+                        f"<p><b>Dialogs handled</b> ({esc(pkg)}): {esc(len(taps))} tap(s) — {esc(tap_text)}</p>"
+                    )
+                    continue
+                summary = record.get("summary") or {}
+                header = (
+                    f"<p><b>Auto-grant</b> ({esc(pkg)}, user {esc(record.get('user', ''))}) — "
+                    f"granted {esc(summary.get('granted', 0))}, already granted "
+                    f"{esc(summary.get('already_granted', 0))}, failed {esc(summary.get('failed', 0))}, "
+                    f"total {esc(summary.get('total', 0))}"
+                    + (" <i>(disabled by AUTO_GRANT=0)</i>" if record.get("auto_grant") is False else "")
+                    + "</p>"
+                )
+                rows_data = []
+                for item in record.get("runtime", []) + record.get("special", []):
+                    name = item.get("permission") or item.get("op") or ""
+                    rows_data.append((
+                        name, item.get("kind", "runtime"), item.get("action", ""),
+                        item.get("after", item.get("result", "")), item.get("error", ""),
+                    ))
+                location = record.get("location") or {}
+                if location:
+                    rows_data.append((
+                        "device location service", "location", location.get("action", ""),
+                        location.get("after", ""), location.get("error", ""),
+                    ))
+                table = (
+                    "<table><tr><th>Permission</th><th>Kind</th><th>Action</th>"
+                    "<th>After</th><th>Error</th></tr>" + rows(rows_data) + "</table>"
+                    if rows_data else ""
+                )
+                blocks.append(header + table)
+            proof_note = ""
+            if (run / "logs" / "permissions_after_dumpsys.txt").is_file():
+                proof_note = (
+                    "<p><small>Raw verification: "
+                    f"<a href='{rel_url('logs', 'permissions_after_dumpsys.txt')}'>permissions_after_dumpsys.txt</a> · "
+                    f"<a href='{rel_url('logs', 'appops_after.txt')}'>appops_after.txt</a>"
+                    "</small></p>"
+                )
+            perms_html = (
+                "<section><h3>App Permissions</h3>" + "".join(blocks) + proof_note + "</section>"
+            )
+        else:
+            perms_html = "<section><h3>App Permissions</h3><p><i>no permission grants recorded</i></p></section>"
+
+        setup = meta.get("setup") or {}
+        setup_html = ""
+        if setup:
+            setup_html = (
+                "<section><h3>Case Setup</h3><table><tr><th>Field</th><th>Value</th></tr>"
+                + "".join(f"<tr><td>{esc(k)}</td><td>{esc(v)}</td></tr>" for k, v in setup.items())
+                + "</table></section>"
+            )
+
         detail = (
-            f"<p><b>Detail:</b> {html.escape(meta.get('detail', ''))}</p>"
+            f"<p><b>Detail:</b> {esc(meta.get('detail', ''))}</p>"
             if meta.get("detail") else ""
         )
         app_line = " ".join(x for x in [
-            html.escape(app.get("package", "")),
-            f"({html.escape(app['version'])})" if app.get("version") else "",
+            esc(app.get("package", "")),
+            f"({esc(app['version'])})" if app.get("version") else "",
         ] if x)
         page = (
             "<!doctype html><meta charset='utf-8'><title>BST Evidence Report</title>"
@@ -605,13 +974,15 @@ class Evidence:
             "section{border:1px solid #ccc;border-radius:8px;padding:14px;margin:14px 0}"
             "td,th{padding:4px 10px;border-bottom:1px solid #ddd;text-align:left}"
             "table{border-collapse:collapse}small{color:#555}</style>"
-            f"<h1>BST Evidence Report</h1><p><b>{html.escape(scenario)}</b></p>"
-            f"<p>{app_line} · {html.escape(str(meta.get('model', '')))} ({html.escape(str(meta.get('serial', '')))})"
-            f" · mode {html.escape(meta.get('mode', ''))} · "
-            f"{html.escape(meta.get('started', ''))} → {html.escape(meta.get('ended', ''))}</p>"
-            f"<p>Outcome: <b style='color:{badge}'>{html.escape(outcome)}</b></p>{detail}"
-            f"<section><h3>Video</h3>{video_html}</section>"
-            f"<section><h3>Screenshots</h3>{shots_html}{warn}</section>"
+            f"<h1>BST Evidence Report</h1><p><b>{esc(scenario)}</b></p>"
+            f"<p>{app_line} · {esc(meta.get('model', ''))} ({esc(meta.get('serial', ''))})"
+            f" · {esc(meta.get('started', ''))} → {esc(meta.get('ended', ''))}</p>"
+            f"<p>Outcome: <b style='color:{badge}'>{esc(outcome)}</b></p>{detail}"
+            f"{root_section}"
+            f"{perms_html}"
+            f"{setup_html}"
+            f"<section><h3>Video</h3>{video_meta}{video_html}</section>"
+            f"<section><h3>Screenshots</h3>{shots_html}</section>"
             f"<section><h3>Logs</h3><p>{logs_html}</p></section>"
             f"<section><h3>Checkpoints</h3><table><tr><th>Name</th><th>Time</th><th>Note</th></tr>"
             f"{checkpoint_rows}</table></section>"
@@ -642,9 +1013,15 @@ def video_worker(directory, serial, bitrate, chunk):
     runtime.mkdir(parents=True, exist_ok=True)
     stop_file = runtime / "stop"
     parts_file = runtime / "parts.txt"
+    fallback_dir = runtime / "fallback"
+    fallback_dir.mkdir(parents=True, exist_ok=True)
     (runtime / "worker.pid").write_text(str(os.getpid()))
     number = 0
     failures = 0
+    fallback_count = 0
+    fallback_next = 0.0
+    fallback_limit = 20
+    fallback_interval = 1.0
     while not stop_file.exists():
         number += 1
         remote = f"/sdcard/bst_ev_{os.getpid()}_{number}.mp4"
@@ -700,6 +1077,12 @@ def video_worker(directory, serial, bitrate, chunk):
                     except subprocess.TimeoutExpired:
                         proc.kill()
                 break
+            now = time.monotonic()
+            if fallback_count < fallback_limit and now >= fallback_next:
+                candidate_file = fallback_dir / f"frame_{fallback_count + 1:04d}.png"
+                if _capture_fallback_frame(serial, candidate_file):
+                    fallback_count += 1
+                fallback_next = time.monotonic() + fallback_interval
             time.sleep(0.2)
         if proc.poll() is None:
             try:
@@ -745,7 +1128,6 @@ def main(argv=None):
     start.add_argument("--package", default="")
     start.add_argument("--version", default="")
     start.add_argument("--serial", default="")
-    start.add_argument("--mode", default=os.environ.get("EVIDENCE_MODE", "auto"))
     start.add_argument("--base-dir", default="")
 
     checkpoint = sub.add_parser("checkpoint")
@@ -756,6 +1138,32 @@ def main(argv=None):
     note = sub.add_parser("note")
     note.add_argument("dir")
     note.add_argument("--text", required=True)
+
+    video_start = sub.add_parser("video-start")
+    video_start.add_argument("dir")
+
+    launch_mark = sub.add_parser("launch-mark")
+    launch_mark.add_argument("dir")
+
+    permissions = sub.add_parser("permissions")
+    permissions.add_argument("dir")
+    permissions.add_argument("--json", required=True)
+
+    dialog = sub.add_parser("permission-dialog")
+    dialog.add_argument("dir")
+    dialog.add_argument("--package", default="")
+    dialog.add_argument("--label", default="")
+    dialog.add_argument("--resource-id", default="")
+
+    target_state = sub.add_parser("target-state")
+    target_state.add_argument("dir")
+    target_state.add_argument("--modules", default="")
+    target_state.add_argument("--enforce", default="")
+    target_state.add_argument("--target-in-denylist", dest="target_in_denylist", default="")
+
+    setup = sub.add_parser("setup")
+    setup.add_argument("dir")
+    setup.add_argument("--field", action="append", default=[])
 
     finalize = sub.add_parser("finalize")
     finalize.add_argument("dir")
@@ -774,10 +1182,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "start":
-            mode = args.mode if args.mode in ("auto", "secure") else "auto"
             ev = Evidence(
                 scenario=args.scenario, case=args.case, package=args.package,
-                version=args.version, serial=args.serial, mode=mode,
+                version=args.version, serial=args.serial,
                 base_dir=args.base_dir or None,
             )
             directory = ev.start()
@@ -788,6 +1195,38 @@ def main(argv=None):
         elif args.command == "note":
             ev = Evidence.load(args.dir)
             ev.note(args.text)
+        elif args.command == "video-start":
+            ev = Evidence.load(args.dir)
+            if ev.start_video():
+                print("video started")
+        elif args.command == "launch-mark":
+            ev = Evidence.load(args.dir)
+            ev.mark_launch()
+        elif args.command == "permissions":
+            ev = Evidence.load(args.dir)
+            record = json.loads(Path(args.json).read_text(encoding="utf-8"))
+            ev.record_permissions(record)
+        elif args.command == "permission-dialog":
+            ev = Evidence.load(args.dir)
+            ev.record_permissions({
+                "kind": "dialog", "package": args.package, "time": now(),
+                "taps": [{
+                    "label": args.label, "resource_id": args.resource_id,
+                }],
+            })
+        elif args.command == "target-state":
+            ev = Evidence.load(args.dir)
+            ev.set_expected(args.modules, args.enforce, args.target_in_denylist)
+        elif args.command == "setup":
+            ev = Evidence.load(args.dir)
+            fields = {}
+            for item in args.field:
+                if "=" not in item:
+                    raise ValueError(f"--field must be key=value (got {item!r})")
+                key, value = item.split("=", 1)
+                if key:
+                    fields[key] = value
+            ev.set_setup(fields)
         elif args.command == "finalize":
             ev = Evidence.load(args.dir)
             ev.finalize(args.outcome, args.detail)

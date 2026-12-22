@@ -153,14 +153,18 @@ c7_wait_install() {
     if ui_find textequals='Successful installation' >/dev/null 2>&1; then
       adbx shell pm path --user current "$PKG" | tr -d '\r' | grep -q '^package:' \
         || { c7_fail 'Success dialog appeared but the target package is not installed.'; return 1; }
+      grant_app_permissions "$PKG"
       for label in LAUNCH Launch OPEN Open DONE Done; do
         if ui_find textequals="$label" >/dev/null 2>&1; then
           ui_tap textequals="$label" || return 1
           nap 2
+          dismiss_permission_dialogs "$PKG"
           case "$(focus_now)" in
-            *"$PKG/"*) return 0 ;;
+            *"$PKG"*) return 0 ;;
           esac
           launch "$PKG" || { c7_fail 'Installed, but could not launch the target app.'; return 1; }
+          nap "$NAP_SHORT"
+          dismiss_permission_dialogs "$PKG"
           return 0
         fi
       done
@@ -221,16 +225,27 @@ c7_main() {
   detect_size
   echo "Case 7: extract and re-sign $PKG on ${DEV_NAME:-$DEV_SERIAL}"
   evidence_start "Case 7 — Certificate Tamper" "$PKG"
+  evidence_setup "re_sign_tool=MT Manager UI" "signing_scheme=V1 + V2 + V3" "install_method=MT Manager installer via UI"
+  if evidence_active; then
+    wake
+    home
+    nap "$NAP_SHORT"
+    evidence_video_start
+  fi
   mt_launch_fresh || return 1
   mt_require_login || return 1
   mt_extract "$PKG" || return 1
   evidence_checkpoint apk_extracted "APK extracted via MT Manager: $MT_APK_PATH"
   c7_sign "$MT_APK_PATH" || return 1
+  evidence_setup "signed_apk=$(basename "$SIGNED_PATH")"
   evidence_note "extracted=$MT_APK_PATH signed=$SIGNED_PATH"
   evidence_checkpoint signed_apk_ready "re-signed APK ready: $(basename "$SIGNED_PATH")"
   c7_install || return 1
+  record_installed_pkg "$PKG" "case7 re-signed build (MT Manager)"
+  evidence_launch_mark
   if evidence_active; then
     nap_long 2
+    dismiss_permission_dialogs "$PKG"
     evidence_checkpoint app_launched "re-signed build installed and launched: $PKG"
   fi
   evidence_finalize completed "APK extracted, re-signed in MT Manager, installed and launched (package $PKG)"

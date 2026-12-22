@@ -464,8 +464,12 @@ fi
 FRIDA_VER="$(frida --version)"
 
 evidence_start "Case 4 — Frida Function Hooking" "$PKG"
+evidence_setup "frida_version=$FRIDA_VER" "frida_mode=${MODE:-spawn}" \
+  "frida_server_dir=$SERVER_DIR" "frida_port=$FRIDA_PORT"
 bring_up_server
 pick_hook
+evidence_setup "frida_server=$SERVER" "hook=$(basename "$HOOK")"
+grant_app_permissions "$PKG"
 
 if evidence_active; then
   {
@@ -492,9 +496,19 @@ rm -f "$UI_XML"
 # Re-run the same hook as many times as the tester wants — a RASP check often needs a
 # few passes (spawn re-launches the app each time), and restarting the whole case just
 # to replay one .js would mean bringing the server up again.
+if evidence_active; then
+  if [ "${MODE:-spawn}" = spawn ]; then
+    wake
+    home
+    nap "$NAP_SHORT"
+  fi
+  evidence_video_start
+fi
 while :; do
   evidence_checkpoint before_hook "frida ${MODE:-spawn} target=$PKG hook=$(basename "$HOOK")"
+  evidence_launch_mark
   run_hook
+  dismiss_permission_dialogs "$PKG"
   evidence_checkpoint after_hook "frida detached: hook=$(basename "$HOOK")"
   hook_again || break
   if ! server_running; then

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Case 8: prepare an APK set while an Android Studio AVD starts, then install."""
+import atexit
 import hashlib
+import json
 import os
 import shlex
 from pathlib import Path
@@ -20,6 +22,7 @@ LIB = PYLIB.parent                            # Automation/lib/android (the .sh 
 BST_ROOT = Path(os.environ.get("BST_ROOT") or LIB.parents[2])
 sys.path.insert(0, str(PYLIB))
 from evidence import Evidence
+from permissions import dismiss_dialogs, grant_permissions, render_text
 
 
 def _nap(seconds):
@@ -321,25 +324,20 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
-def start_evidence(serial, info, source):
+def start_evidence(serial, info, source, avd="", source_mode="", file_count=1, install_method=""):
     if os.environ.get("RECORD", "0").strip() != "1":
         return None
     try:
-        mode = os.environ.get("EVIDENCE_MODE", "auto").strip().lower()
-        if mode not in ("auto", "secure"):
-            print(f"  WARN: EVIDENCE_MODE={mode!r} is not auto or secure — using auto", file=sys.stderr)
-            mode = "auto"
         ev = Evidence(
             scenario="Case 8 — Emulator",
             case=os.environ.get("CASE_NAME", "case8-emulator.sh"),
             package=info["name"],
             version=info.get("versionName", ""),
             serial=serial,
-            mode=mode,
             base_dir=os.environ.get("RECORDINGS_DIR") or None,
         )
         directory = ev.start()
-        print(f"  evidence: on ({ev.mode}) -> {directory}")
+        print(f"  evidence: on -> {directory}")
         digest = file_sha256(source)
         ev.save_text("apk_info.txt", "\n".join([
             f"source={source.name}",
@@ -348,11 +346,76 @@ def start_evidence(serial, info, source):
             f"versionName={info.get('versionName', '')}",
             f"versionCode={info.get('versionCode', '')}",
         ]) + "\n")
+        ev.set_setup({
+            "emulator_avd": avd,
+            "apk_source": source_mode,
+            "source_apk": source.name,
+            "apk_files": file_count,
+            "install_method": install_method,
+        })
         ev.note(f"source={source.name} sha256={digest}")
         return ev
     except Exception as error:
         print(f"  WARN: evidence could not start: {error}", file=sys.stderr)
         return None
+
+
+def register_cleanup(serial, package, label):
+    """Append this emulator install to the run's cleanup registry. Under the runner the
+    runner cleans it after every selected case; standalone, clean it when this process
+    exits (after reopen_loop)."""
+    line = f"{serial}\t{package}\t{label}\n"
+    path = os.environ.get("BST_CLEANUP_FILE", "").strip()
+    if path:
+        try:
+            with open(path, "a", encoding="utf-8") as stream:
+                stream.write(line)
+        except OSError as error:
+            print(f"  WARN: could not register cleanup for {package}: {error}", file=sys.stderr)
+        return
+    try:
+        fd, path = tempfile.mkstemp(prefix="bst-cleanup-case8-", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(line)
+    except OSError as error:
+        print(f"  WARN: could not create cleanup registry: {error}", file=sys.stderr)
+        return
+    os.environ["BST_CLEANUP_FILE"] = path
+
+    def cleanup():
+        if os.environ.get("KEEP_INSTALLED", "0").strip() == "1":
+            print(f"  cleanup: KEEP_INSTALLED=1 — keeping {package} on {serial}")
+            return
+        try:
+            result = adb(serial, "uninstall", package, timeout=120)
+            if "Success" in result:
+                print(f"  cleanup: uninstalled {package} from {serial} ({label})")
+            else:
+                print(f"  cleanup: WARN could not uninstall {package} from {serial}: {result}", file=sys.stderr)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            print(f"  cleanup: WARN could not uninstall {package} from {serial}: {error}", file=sys.stderr)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+    atexit.register(cleanup)
+
+
+def launch_package(serial, package):
+    """Open the app by package name (launcher intent through monkey)."""
+    adb(serial, "shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1")
+
+
+def record_dialogs(ev, package, taps):
+    if not ev or not taps:
+        return
+    ev.record_permissions({"kind": "dialog", "package": package, "taps": taps})
+    ev.save_text("permission_dialogs.txt", "".join(
+        f"package={package} dialog={tap.get('dialog', '')} "
+        f"tap={tap.get('label') or tap.get('resource_id')} res={tap.get('resource_id', '')}\n"
+        for tap in taps
+    ))
 
 
 def install_and_launch(serial, files, info, is_bundle, native, ev=None):
@@ -373,14 +436,31 @@ def install_and_launch(serial, files, info, is_bundle, native, ev=None):
         raise RuntimeError(f"Installation did not report success: {result}")
     if not adb(serial, "shell", "pm", "path", "--user", "current", package).startswith("package:"):
         raise RuntimeError("Installed package could not be verified.")
+    register_cleanup(serial, package, "case8 emulator install")
+    record = grant_permissions(serial, package, proof_dir=str(ev.dir) if ev else None)
+    if ev:
+        ev.record_permissions(record)
+        ev.save_text("permissions.json", json.dumps(record, indent=2, ensure_ascii=False) + "\n")
+        ev.save_text("permissions.txt", render_text(record))
     adb(serial, "shell", "input", "keyevent", "224")
     adb(serial, "shell", "wm", "dismiss-keyguard")
-    print(f"Launching {package} inside {serial} ...")
-    adb(serial, "shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1")
     if ev:
-        time.sleep(_nap(3))
+        adb(serial, "shell", "input", "keyevent", "3")
+        time.sleep(_nap(1))
+        ev.start_video()
+    print(f"Launching {package} inside {serial} ...")
+    launch_package(serial, package)
+    if ev:
+        ev.mark_launch()
+        time.sleep(_nap(2))
+        taps = dismiss_dialogs(serial, package)
+        if taps:
+            record_dialogs(ev, package, taps)
         ev.checkpoint("app_launched", f"clean install launched on {serial}")
         ev.finalize("completed", f"APK installed on {info['name']} ({info.get('versionName', 'unknown')}) and launched")
+    else:
+        time.sleep(_nap(3))
+        dismiss_dialogs(serial, package)
     print("Case 8 complete: clean install and launch requested. Emulator left running.")
     reopen_loop(serial, package)
 
@@ -401,8 +481,10 @@ def reopen_loop(serial, package):
         if answer not in ("y", "yes"):
             return
         try:
-            adb(serial, "shell", "monkey", "-p", package,
-                "-c", "android.intent.category.LAUNCHER", "1")
+            grant_permissions(serial, package)
+            launch_package(serial, package)
+            time.sleep(_nap(2))
+            dismiss_dialogs(serial, package)
             print(f"  launched {package}")
         except (RuntimeError, subprocess.SubprocessError) as error:
             print(f"  could not launch: {error}", file=sys.stderr)
@@ -440,7 +522,10 @@ def main():
             raise RuntimeError("Extracted APK package differs from the selected source package.")
         print(f"[{info['name']}] {info.get('versionName', 'unknown')} ({info['versionCode']})")
         wait_for_emulator(serial, name, process, log, timeout)
-        ev = start_evidence(serial, info, source)
+        ev = start_evidence(
+            serial, info, source, avd=name, source_mode=mode, file_count=len(files),
+            install_method=("adb install-multiple" if source.suffix.lower() == ".apks" else "adb install"),
+        )
         try:
             install_and_launch(serial, files, info, source.suffix.lower() == ".apks", native, ev=ev)
         except BaseException as error:

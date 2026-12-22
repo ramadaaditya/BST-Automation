@@ -12,6 +12,7 @@ detect_size
 
 apply_state OFF OFF OFF "$TARGET_PKG"
 evidence_start "Case 1 — Root-Without Modules"
+evidence_target_state OFF OFF OFF
 recorded_demo_open_target 0
 evidence_finalize_verdict
 echo "case1 (Root-Without Modules) done on $DEV_SERIAL"

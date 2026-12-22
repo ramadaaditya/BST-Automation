@@ -12,6 +12,7 @@ detect_size
 
 apply_state ON OFF OFF "$TARGET_PKG"
 evidence_start "Case 2 — Root with Zygisk and LSPosed"
+evidence_target_state ON OFF OFF
 recorded_demo_open_target 0
 evidence_finalize_verdict
 echo "case2 (Root with Zygisk and LSPosed) done on $DEV_SERIAL"

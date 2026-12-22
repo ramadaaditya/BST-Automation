@@ -30,7 +30,13 @@ gate() {
   esac
 }
 
-open_app() { echo "   opening $1 ..."; wake; launch "$1"; nap 2; }
+open_app() {
+  echo "   opening $1 ..."
+  wake
+  grant_app_permissions "$1"
+  launch_target_evidence "$1"; nap 2
+  dismiss_permission_dialogs "$1"
+}
 
 # --- flow ---------------------------------------------------------------------
 # 1) target package to clone
@@ -39,6 +45,7 @@ if [ -z "$PKG" ]; then read -rp "1) target app package id to clone: " PKG; fi
 [ -n "$PKG" ] || { echo "package id required" >&2; exit 1; }
 echo "1) cloning target: $PKG"
 evidence_start "Case 6 — Virtual Environment (clone target app)" "$PKG"
+evidence_setup "super_clone_pkg=$SUPERCLONE_PKG" "parallel_space_pkg=$PARALLEL_PKG" "gbox_pkg=$GBOX_PKG" "interaction=manual gates inside each virtual app"
 evidence_note "target to clone: $PKG"
 
 # ===== Super Clone ============================================================

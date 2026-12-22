@@ -37,7 +37,9 @@ find "$STAGE/Automation" \( -name '*.bak' -o -name '.DS_Store' -o -name '*.apk' 
 #
 # Android needs on this Mac: adb, python3 (always); frida (case 4); android-unpinner
 # (case 5, also supplies aapt2); Android emulator + an AVD (case 8). RECORD=1 evidence
-# bundles are written under bst-recordings/; EVIDENCE_MODE=secure handles FLAG_SECURE apps.
+# bundles are written under bst-recordings/ (recording starts on the home screen before
+# the target app is opened by package name). Permissions are auto-granted before launch;
+# packages installed by the harness are uninstalled after all selected scenarios finish.
 # On every Android test device: MT Manager installed AND logged in.
 # iOS needs a jailbroken iPhone running frida-server, a python that can `import frida`,
 # and libimobiledevice (brew install libimobiledevice ideviceinstaller).

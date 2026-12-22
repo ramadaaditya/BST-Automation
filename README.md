@@ -81,23 +81,42 @@ off — that would be case 1's target state and could produce a false PASS.
 
 After the state is verified, `RECORD=1` writes an evidence bundle to
 `recordings/<package>_case<N>_<timestamp>/` holding `video/`, `screenshots/`, `logs/`,
-`meta.json`, `report.html` and `SHA256SUMS.txt`. In `auto` mode (default) it records
-`adb shell screenrecord` in ~170s chunks and takes `screencap` screenshots at checkpoints;
-`logs/` carries logcat, device/integrity/signing snapshots and per-case tool logs, and
-`report.html` indexes everything. Cases 1–3 checkpoint the demo tour (Magisk → Modules →
-Hide My Applist for case 3 → target app); UI labels there are best-effort and do not affect
-the verdict. When an app blanks screencaps (`FLAG_SECURE`), set `EVIDENCE_MODE=secure`: it
-uses `EVIDENCE_CAMERA_CMD` (with an `{out}` placeholder) or asks you to start/stop an
-external camera, saves UI XML dumps and logs, and asks for a manual photo at each
-checkpoint. Evidence starts only after state/reboot work, and stays opt-in because
-recording itself can be detected.
+`meta.json`, `report.html` and `SHA256SUMS.txt`. The bundle and logs start immediately.
+Screenrecord starts on the home screen right before the target is opened by package name
+(`monkey -p <pkg>`), so the home screen, splash screen and any startup crash are captured.
+Launches do not wait for the target window or guard foreground, so a crash does not abort
+recording. The recording is held to at least 10s (`EVIDENCE_MIN_SECONDS`) and to
+`EVIDENCE_POST_LAUNCH_SECONDS` (default 8s) after the launch request. It records
+`adb shell screenrecord` in ~170s chunks and takes `screencap` screenshots at checkpoints.
+Because SurfaceFlinger emits frames only on screen updates, a completely static screen can
+yield a 0-duration MP4; while recording, periodic `screencap` frames are kept in
+`.runtime/fallback/`, and if finalize finds the MP4 shorter than `EVIDENCE_MIN_SECONDS` it
+rebuilds `video/part01.mp4` from those frames using host `ffmpeg` (recorded in
+`meta["video_fallback"]` and on the report). Without `ffmpeg` or frames the original video
+is kept with a warning.
+
+`logs/` carries logcat, device/integrity/signing snapshots, the
+root/root-manager/module/denylist state (`root_state.json`, `root_state.txt`),
+permission grants with raw post-grant proof (`permissions.json`, `permissions.txt`,
+`permissions_after_dumpsys.txt`, `appops_after.txt`) and per-case tool logs; `meta.json`
+and `report.html` also show the structured root & module setup (expected vs observed for
+cases 1–3), the case-specific setup (frida server/hook, patch tool, virtual apps,
+re-signing, emulator AVD) and the permissions granted. The target app's runtime
+permissions are granted automatically before launch (`pm grant` / `appops`, with a
+permission-dialog fallback), the device location service is switched on, and any GMS
+Location Accuracy prompt is accepted ("Turn on") rather than declined; every grant and
+dialog tap is recorded. `AUTO_GRANT=0` inspects without granting.
+Cases 1–3 checkpoint the demo tour (Magisk → Modules → Hide My Applist for case 3 → target
+app) as screenshots and record from home through the tour and target launch. UI labels
+there are best-effort and do not affect the verdict. Evidence starts only after
+state/reboot work, and stays opt-in because recording itself can be detected.
 
 ## Requirements
 
 On the Mac: `adb`, `python3`, plus `frida` (case 4), `android-unpinner` (case 5, also supplies
-`aapt2`), and the Android emulator with an AVD (case 8). `ffmpeg` is optional for
-secure-mode external camera capture. `uiautomator2` is installed automatically into a
-private venv on first run.
+`aapt2`), and the Android emulator with an AVD (case 8). `uiautomator2` is installed
+automatically into a private venv on first run. `ffmpeg` is optional: when present it
+rebuilds a too-short/static-screen recording from periodic screenshots.
 
 On every test device: MT Manager installed and logged in. Cases 1–4 need root (Magisk);
 cases 5–8 do not.
@@ -144,13 +163,14 @@ Useful environment variables:
 | `MAGISK_PKG` | override the auto-detected Magisk manager package (official `com.topjohnwu.magisk`, Alpha `io.github.vvb2060.magisk`, Kitsune `io.github.huskydg.magisk` / `io.github.x0eg0.magisk`, or a renamed/hidden build). Detection scans those packages, then any installed package whose id contains `magisk`, and reports the variant/manager/binary version at run start |
 | `MODULE_DIR` | folder of `.zip` module files for cases 1–3 auto-install (default `modules/` in the repo, `bst-modules/` beside the bundle). Matched by module `id`/`name` from `module.prop`, or by filename; one `.zip` per module |
 | `HMA_PKG` | package launched for case 3's Hide My Applist demo step (default `com.tsng.hidemyapplist`) |
-| `RECORD` | `1` writes an Android evidence bundle (video, checkpoint screenshots/UI XML, logcat, snapshots, meta, report) under `RECORDINGS_DIR`; off by default because recording can itself be detected |
+| `RECORD` | `1` writes an Android evidence bundle (video, checkpoint screenshots, logcat, root/module state, permission grants, snapshots, meta, report) under `RECORDINGS_DIR`; off by default because recording can itself be detected |
 | `RECORDINGS_DIR` | root folder for evidence bundles (default `recordings/` in the repo; `bst-recordings/` beside the bundle); gitignored |
-| `EVIDENCE_MODE` | `auto` (default: screenrecord chunks + screencap checkpoints) or `secure` (for `FLAG_SECURE` apps: external camera or manual recording, UI XML dumps, manual checkpoint photos) |
-| `EVIDENCE_CAMERA_CMD` | secure mode: external camera command with `{out}` replaced by the output path; without it secure mode asks you to start/stop recording manually |
-| `EVIDENCE_CHUNK_SECONDS` | auto-mode screenrecord chunk length in seconds (default 170, clamped 10–180) so long cases arrive as multiple parts |
-| `RECORD_BITRATE` | auto-mode screenrecord bitrate (default `4M`) |
-| `EVIDENCE_NO_PAUSE` | `1` skips secure-mode prompts (manual camera start/stop and manual photo), e.g. in batch runs; `ASSUME_YES=1` does the same |
+| `EVIDENCE_MIN_SECONDS` | minimum finalized video length in seconds (default `10`); a shorter case is held before stopping screenrecord, and a still-too-short/static-screen MP4 is rebuilt from periodic screenshots with `ffmpeg` when available |
+| `EVIDENCE_POST_LAUNCH_SECONDS` | seconds to keep recording after the target launch is requested before finalize (default `8`); works together with `EVIDENCE_MIN_SECONDS` |
+| `EVIDENCE_CHUNK_SECONDS` | screenrecord chunk length in seconds (default 170, clamped 10–180) so long cases arrive as multiple parts |
+| `RECORD_BITRATE` | screenrecord bitrate (default `4M`) |
+| `AUTO_GRANT` | `1` (default) grants the target app's declared runtime permissions and special appops before launch, enables the device location service, and accepts the GMS Location Accuracy prompt; `0` only inspects/records, leaving permissions unset |
+| `KEEP_INSTALLED` | `1` keeps packages the harness installed (cases 5, 7, 8) instead of uninstalling them after all scenarios finish |
 | `DELAY_SCALE` | UI speed multiplier for **every** case — asked after the scenario; `2` = more patient. Set it in the environment to skip the prompt |
 | `NAP_MAX` | optional cap per settle; **unset by default** — capping it makes the Magisk screens get read before they finish changing |
 | `MODE` | `spawn` (default) or `attach` for case 4 |
@@ -169,6 +189,13 @@ run, and relaunching is far cheaper than re-running the scenario, which would re
 the device state and may reboot. Case 4 has its own richer version of this — it replays
 the chosen frida hook without restarting the server.
 
+Packages installed by the harness — case 5's patched build, case 7's re-signed build and
+case 8's emulator install — are registered during the run and uninstalled only after
+**every** selected scenario and reopen loop has finished (also on an early exit).
+`KEEP_INSTALLED=1` skips the uninstall. A pre-existing target app used by cases 1–4 is
+never registered or removed. A case run directly, outside the runner, owns its registry
+and cleans up when that case exits, after its reopen loop.
+
 Retrieved and patched APKs land in `extracted/` (or `$EXTRACTED_DIR`). Evidence bundles land in `recordings/` (or `$RECORDINGS_DIR`), named after the package and case. Local module `.zip` files live in `modules/` (or `$MODULE_DIR`), one `.zip` per module.
 
 ## Layout
@@ -185,13 +212,16 @@ lib/base.sh             paths, menu + number parsing — sourced first by everyt
 lib/devices.sh          device and platform detection, for both
 lib/preflight.sh        the dependency report
 
-lib/android/common.sh   adb + UI layer, the Magisk CLI/files state engine, module auto-install, evidence wrappers, demo tour
+lib/android/common.sh   adb + UI layer, the Magisk CLI/files state engine, module auto-install, evidence wrappers, permissions, demo tour
+lib/android/cleanup.sh  cleanup registry for harness-installed packages (shared with the runner)
 lib/android/mtmanager.sh   MT Manager helpers (cases 4, 5, 7, 8)
 lib/android/device-ready.sh   keyguard
 lib/android/emulator-extract.sh   case 8's extraction step
 lib/android/py/         uifind.py (element lookup), u2driver.py (persistent uiautomator2
                         agent), emulator-case.py (case 8), app-info.py, evidence.py
-                        (RECORD=1 bundle, video/logcat workers, report)
+                        (RECORD=1 bundle, video/logcat workers, report), rootstate.py
+                        (root/manager/module/denylist snapshot), permissions.py
+                        (runtime permission grants, raw proof, dialog/location prompt dismissal)
 
 lib/ios/device.sh       app inventory, install/uninstall, launch, the verdicts
 lib/ios/ui.sh           the tap layer

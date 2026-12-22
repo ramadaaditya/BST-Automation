@@ -122,6 +122,7 @@ esac
 echo "   APK: $APK"
 
 evidence_start "Case 5 — Debug Testing (android-unpinner)" "$PKG"
+evidence_setup "patch_tool=android-unpinner patch-apks" "apk_source=$SRC" "apk=$(basename "$APK")"
 evidence_note "APK=$APK package=$PKG"
 
 # --- 5) run `android-unpinner patch-apks` (local patch only; device untouched) --
@@ -134,6 +135,7 @@ fi
 UNPINNED="${APK%.*}.unpinned.${APK##*.}"             # foo.apk -> foo.unpinned.apk
 [ -f "$UNPINNED" ] || { echo "!! patched APK was not produced: $UNPINNED" >&2; exit 1; }
 echo "   patched APK ready: $UNPINNED"
+evidence_setup "patched_apk=$(basename "$UNPINNED")" "install_method=adb install --no-incremental"
 evidence_note "patched APK=$UNPINNED"
 
 # --- 6) on the device: uninstall the same package if present ------------------
@@ -149,6 +151,7 @@ fi
 echo "6) installing the patched APK via adb ..."
 if adbx install --no-incremental "$UNPINNED" || adbx install "$UNPINNED"; then
   echo "   installed $PKG (patched/debuggable) on $DEV_SERIAL."
+  record_installed_pkg "$PKG" "case5 patched build (android-unpinner)"
   evidence_checkpoint patched_installed "patched/debuggable build installed: $PKG"
 else
   echo "!! adb install failed." >&2
@@ -158,10 +161,15 @@ fi
 # --- 8) open the app ----------------------------------------------------------
 echo "7) opening $PKG ..."
 wake
-launch "$PKG"                                        # monkey LAUNCHER intent
+grant_app_permissions "$PKG"
+launch_target_evidence "$PKG"
 if evidence_active; then
   nap_long 3
+  dismiss_permission_dialogs "$PKG"
   evidence_checkpoint app_launched "patched/debuggable build launched: $PKG"
+else
+  nap "$NAP_SHORT"
+  dismiss_permission_dialogs "$PKG"
 fi
 evidence_finalize completed "android-unpinner patched/debuggable build installed and launched (package $PKG)"
 

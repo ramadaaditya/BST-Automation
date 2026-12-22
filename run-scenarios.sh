@@ -54,10 +54,15 @@ intro() {
               (brew install libimobiledevice ideviceinstaller). Without the
               frida side the cases still run and ask you to tap.
 
-  Evidence    RECORD=1 writes per-case bundles under recordings/: video,
-              checkpoint screenshots, logcat, snapshots, meta.json and report.html.
-              EVIDENCE_MODE=secure handles FLAG_SECURE apps (external camera or
-              manual recording; UI XML + logcat stay automatic).
+  Evidence    RECORD=1 writes per-case bundles under recordings/: recording starts
+              from the home screen before the target is opened by package name, so
+              splash and crash are captured (at least 10s plus a post-launch hold),
+              plus checkpoint screenshots, logcat, snapshots, root/module state,
+              permission grants + raw proof, meta.json and report.html. Target app
+              runtime permissions are granted before launch.
+  Cleanup     Packages installed by the harness (cases 5, 7, 8) are uninstalled only
+              after every selected scenario and reopen loop has finished.
+              KEEP_INSTALLED=1 keeps them on the device.
 
   Recommended layout — keep this suite next to android-unpinner and your
   frida hooks, and both are found without configuring anything.
@@ -102,6 +107,18 @@ preflight || exit 1
 # paired to Xcode must not start asking questions in the middle of an Android run.
 pick_device || exit 1
 echo
+
+# Cleanup registry for packages installed by the harness (cases 5, 7, 8): one file for
+# this whole Android run, cleaned after every selected case and reopen loop has finished
+# (and from the EXIT trap if the run stops early). Pre-existing target apps for cases 1-4
+# are never registered. Case 8's emulator appends its own serial to this same file.
+CLEANUP_FILE=""
+if [ -n "${PLATFORM:-}" ] && [ "$PLATFORM" != ios ]; then
+  source "$HERE/lib/android/cleanup.sh"
+  bst_cleanup_init
+  CLEANUP_FILE="$BST_CLEANUP_FILE"
+  trap 'rc=$?; bst_cleanup_installed "$CLEANUP_FILE" || true; bst_cleanup_forget "$CLEANUP_FILE" || true; exit $rc' EXIT
+fi
 
 # --- 3) scenario --------------------------------------------------------------
 # The folder decides the platform: cases/android/ and cases/ios/ are listed by the
@@ -169,11 +186,11 @@ if [ "$BATCH" = 1 ]; then
   export DELETE_DEVICE_COPY="${DELETE_DEVICE_COPY:-0}"  # keep on-device copies
 fi
 
-# Opt-in evidence bundle (Android): video + checkpoint screenshots + logs + meta + report,
-# written under RECORDINGS_DIR named after the target package and case.
+# Opt-in evidence bundle (Android): video + checkpoint screenshots + logs + root/module
+# state + permissions + meta + report, written under RECORDINGS_DIR named after the
+# target package and case.
 export RECORD="${RECORD:-0}"
 export RECORDINGS_DIR="${RECORDINGS_DIR:-$HERE/recordings}"
-export EVIDENCE_MODE="${EVIDENCE_MODE:-auto}"
 
 # Case 8 owns its own source selection and can run with no phone attached (manual APK
 # on an emulator), so it must not go through the device requirement. Mixed batches
@@ -351,7 +368,7 @@ for idx in "${SELECTED[@]}"; do
       if [ "$PLATFORM" = ios ]; then
         echo "   WARN: RECORD=1 is wired for Android cases only so far — $CASE_NAME will not be recorded." >&2
       else
-        echo "   evidence: on ($EVIDENCE_MODE) -> $RECORDINGS_DIR"
+        echo "   evidence: on -> $RECORDINGS_DIR"
       fi
     fi
     echo
@@ -370,5 +387,17 @@ if [ "$SEL_COUNT" -gt 1 ] || [ "$BATCH" = 1 ]; then
   echo
   echo "== Batch summary =="
   for line in "${SUMMARY[@]}"; do printf '  %s\n' "$line"; done
+fi
+
+# Every scenario (including its reopen loops) has finished or failed — only now remove
+# what the harness itself installed. KEEP_INSTALLED=1 skips this. The EXIT trap repeats
+# the call, which is a no-op once the file is gone.
+if [ -n "$CLEANUP_FILE" ] && [ -s "$CLEANUP_FILE" ]; then
+  echo
+  echo "== Cleanup =="
+fi
+if [ -n "$CLEANUP_FILE" ]; then
+  bst_cleanup_installed "$CLEANUP_FILE" || true
+  bst_cleanup_forget "$CLEANUP_FILE" || true
 fi
 [ "$ANY_FAIL" = 0 ] || exit 1

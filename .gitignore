@@ -87,3 +87,5 @@ bst-recordings/
 # machine-local, never committed.
 modules/
 bst-modules/
+
+sectest/
