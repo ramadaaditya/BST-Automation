@@ -48,8 +48,10 @@ hook_scan() { # directories holding .js files, no more than two levels below $ba
     | sort -s -k1,1n | cut -f2-
 }
 
-if [ -z "$HOOK_DIR" ] && ls "$FRIDAENV/Hooking"/*.js >/dev/null 2>&1; then
-  HOOK_DIR="$FRIDAENV/Hooking"                       # author's own layout wins, unchanged
+if [ -z "$HOOK_DIR" ]; then
+  for _hd in "$BST_ENV/Hooking" "$FRIDAENV/Hooking"; do
+    if ls "$_hd"/*.js >/dev/null 2>&1; then HOOK_DIR="$_hd"; break; fi
+  done
 fi
 if [ -z "$HOOK_DIR" ]; then
   HOOK_BASE="${BST_LAUNCH_DIR:-$PWD}"

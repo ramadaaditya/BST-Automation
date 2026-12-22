@@ -40,6 +40,9 @@ dist/
 env/
 venv/
 
+# Isolated BST host environment (created by ./setup-env.sh). Machine-local venv/binaries.
+bst-env/
+
 # Unit test / coverage reports
 htmlcov/
 .tox/

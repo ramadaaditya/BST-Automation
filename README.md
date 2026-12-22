@@ -113,26 +113,63 @@ state/reboot work, and stays opt-in because recording itself can be detected.
 
 ## Requirements
 
-On the Mac: `adb`, `python3`, plus `frida` (case 4), `android-unpinner` (case 5, also supplies
-`aapt2`), and the Android emulator with an AVD (case 8). `uiautomator2` is installed
-automatically into a private venv on first run. `ffmpeg` is optional: when present it
+On the Mac: `python3` (3.10+ to build the env) and `adb`; `setup-env.sh` creates an isolated
+`bst-env/venv` with `frida` + `frida-tools` (case 4), `uiautomator2` (fast UI dumps for every
+Android case), and `android-unpinner` (case 5, also supplies `aapt2`). If `adb` is not on
+PATH, setup downloads Android platform-tools into `bst-env/platform-tools`. The Android
+emulator with an AVD is still needed for case 8, and `ffmpeg` is optional: when present it
 rebuilds a too-short/static-screen recording from periodic screenshots.
 
-On every test device: MT Manager installed and logged in. Cases 1–4 need root (Magisk);
-cases 5–8 do not.
+On every test device: MT Manager installed and logged in. Cases 1–4 need root (Magisk for
+1–3); cases 5–8 do not.
 
 ## Setup
 
-None. The device is whatever `adb` reports — one attached phone is selected silently, and
-with several the runner lists them and asks which. No serials, names or PINs are stored
-anywhere, so there is nothing to configure and nothing to keep out of this repo.
+```bash
+./setup-env.sh          # 1. create ./bst-env/venv + tools (and fetch adb if missing)
+./setup-env.sh check    # 2. host env + attached device readiness (non-mutating)
+./run-scenarios.sh      # 3. run a scenario (every choice is prompted)
+```
 
-Optional: drop Magisk module `.zip` files into `modules/` (one per module) so cases 1–3 can
-auto-install Zygisk Next / LSPosed when the device does not have them yet.
+Everything installed by setup stays inside `bst-env/` (gitignored, about 365 MB; delete it
+to reset, or point `BST_ENV` at another folder). No system Python packages and no Homebrew
+installs happen. For the handover bundle the same commands are:
 
-A locked device is asked for its PIN when the scenario starts, and asked again if the
-reboot in case 2 or 3 brings the keyguard back. It lives in that process only and is
-never written to disk.
+```bash
+./bst-tools.sh setup-env
+./bst-tools.sh check
+./bst-tools.sh
+```
+
+`check` reports host tools plus, for each ready Android device, the model/Android version,
+MT Manager presence, detected root manager + `su`, target apps matching `TARGET_PREFIX` /
+`TARGET_PKG`, local module `.zip` count, frida-server version/arch match, case 6 virtual
+apps, and emulator/AVD availability. It is read-only and never prompts the device for root.
+Hooks for case 4 live in `bst-env/Hooking`, `Hooking/` next to the suite/bundle, or
+`HOOK_DIR`; set `HOOK_DIR` to skip the search.
+
+### What happens on a brand-new device
+
+- `adb` must be authorized (`adb devices` shows `device`, not `unauthorized`/`offline`).
+  Without a ready device only case 8's manual local-APK mode can run.
+- MT Manager must be installed and logged in. Missing MT Manager blocks cases 4/5/7 and
+  case 8's auto-extraction; unchecked login is caught by those cases before extraction.
+- Cases 1–3 need root with the Magisk CLI/files layout and, when Zygisk Next / LSPosed are
+  missing, matching `.zip` files in `modules/`. Without them the case stops as `UNKNOWN`
+  instead of reading a missing module as off. KernelSU/APatch devices are reported by
+  `check` with a warning that cases 1–3 expect Magisk.
+- Case 4 needs root, a hooks folder, and a frida-server in `/data/local/tmp` matching the
+  env's `frida --version` and the device ABI (`check` prints the expected filename).
+- The target app must be installed on the device for cases 1–5 and 7 (the runner lists
+  third-party packages matching `TARGET_PREFIX`); case 8 can take a local APK. Case 6 also
+  needs Super Clone, Parallel Space and GBox installed.
+- On any device the runner asks for the PIN only in-process if the screen is locked;
+  permissions (including location) are granted automatically before launch, and packages
+  the harness installs (cases 5, 7, 8) are uninstalled after all selected scenarios finish.
+  Pre-existing target apps used by cases 1–4 are never uninstalled.
+
+No serials, names or PINs are stored anywhere, so there is nothing to configure and nothing
+to keep out of this repo.
 
 The platform is derived rather than asked: `adb` only ever sees Android, so an attached
 device settles it. iOS is looked for only when no Android device is found — an iPhone
@@ -142,12 +179,17 @@ the `# PLATFORM:` header each case declares.
 ## Usage
 
 ```bash
+./setup-env.sh check    # optional preflight + device readiness
 ./run-scenarios.sh      # no arguments; every choice is prompted
 ```
 
 It opens with the project header, a preflight report and the recommended folder layout,
 then detects the **device** and the platform it implies, and asks for a **scenario** and
-the **target app**.
+the **target app**. The device is whatever `adb` reports — one attached phone is selected
+silently, and with several the runner lists them and asks which. Module `.zip` files can be
+dropped into `modules/` (one per module) for cases 1–3 auto-install. A locked device is
+asked for its PIN when the scenario starts, and asked again if the reboot in case 2 or 3
+brings the keyguard back; it lives in that process only and is never written to disk.
 
 Case 8 still works with no phone attached at all: its manual mode installs a local APK
 onto an emulator, so the scenario is chosen before the device becomes a requirement.
@@ -156,7 +198,10 @@ Useful environment variables:
 
 | Variable | Effect |
 |----------|--------|
-| `HOOK_DIR` | folder of `.js` frida hooks for case 4 (otherwise auto-detected, then prompted) |
+| `BST_ENV` | isolated host env directory (default `./bst-env` beside the suite/bundle); holds `venv/` and optional `platform-tools/` |
+| `BST_PYTHON` | Python 3.10+ interpreter used by `setup-env.sh` to create the venv |
+| `UNPINNER_SOURCE` | `pip` source for `android-unpinner` (default `git+https://github.com/mitmproxy/android-unpinner.git`; can be a local checkout path) |
+| `HOOK_DIR` | folder of `.js` frida hooks for case 4 (otherwise auto-detected in `$BST_ENV/Hooking`, `Hooking/`, then prompted) |
 | `HOOK` | case 4: `.js` filename in `HOOK_DIR` (or a full path) to skip the hook menu |
 | `SCENARIOS` | batch mode: comma-separated scenario numbers (`1,2,3`) run back to back in one process with prompt-free defaults; `SCENARIO=1` is the single-case shorthand. Unless overridden, batch exports `REBOOT=1`, `REOPEN=0`, `APK_SOURCE=auto`, `DELETE_DEVICE_COPY=0`, `ASSUME_YES=1`. With `TARGET_PKG` set, the prefix/app menu is skipped |
 | `REOPEN` | `0` skips the end-of-case `open <pkg> again?` loop (and case 4's hook-again loop) |
@@ -201,14 +246,16 @@ Retrieved and patched APKs land in `extracted/` (or `$EXTRACTED_DIR`). Evidence 
 ## Layout
 
 ```
+setup-env.sh            isolated env setup (bst-env/), host + device check, run
 run-scenarios.sh        intro + preflight, then device / scenario / target
 make-bundle.sh          packs everything into a single self-extracting bst-tools.sh
+bst-env/                gitignored venv + optional platform-tools created by setup-env.sh
 modules/                local module .zip files for cases 1–3 auto-install (gitignored)
 
 cases/android/          the 8 Android scenarios, one script each
 cases/ios/              the 2 iOS scenarios
 
-lib/base.sh             paths, menu + number parsing — sourced first by everything
+lib/base.sh             paths (BST_ENV, FRIDAENV), menu + number parsing — sourced first by everything
 lib/devices.sh          device and platform detection, for both
 lib/preflight.sh        the dependency report
 
@@ -296,5 +343,6 @@ Driving the real UI is deliberate. A shortcut over `adb shell` could leave an ar
 app distinguishes from the real thing — and then the shortcut gets tested, not the defence.
 
 To hand the suite to a colleague, run `./make-bundle.sh` and share the resulting
-`bst-tools.sh`. It carries `run-scenarios.sh`, `lib/` and `cases/` only — no venv, no hooks,
-no extracted APKs.
+`bst-tools.sh`. It carries `setup-env.sh`, `run-scenarios.sh`, `lib/` and `cases/` only — no
+venv, no hooks, no extracted APKs. The colleague runs `./bst-tools.sh setup-env` once to
+create `bst-env/` beside it, then `./bst-tools.sh check` and `./bst-tools.sh`.

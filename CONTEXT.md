@@ -16,14 +16,19 @@ the phone.
 The apps belong to our clients, who gave written permission for security testing. Nothing
 here is used outside that scope.
 
-- **Run:** `./run-scenarios.sh`. It takes no arguments; every choice is prompted.
+- **Set up + run:** `./setup-env.sh` creates the isolated `bst-env/venv` (frida,
+  frida-tools, uiautomator2, android-unpinner; fetches adb if missing), `./setup-env.sh
+  check` reports host + device readiness read-only, then `./run-scenarios.sh` takes no
+  arguments; every choice is prompted.
 - **Full reference:** `README.md`, which has every environment variable, the requirements
   and the layout.
 - **Hooks:** frida `.js` hooks are not in the repo. Bring your own for Android case 4: the
-  case looks for folders of `.js` files and asks, or set `HOOK_DIR` to skip the question.
-- **Bundle (optional):** `./make-bundle.sh` packs the runner, `lib/` and `cases/` into one
-  `bst-tools.sh`, for someone who only needs to run it. It is not secret: anyone holding
-  the file can unpack it.
+  case looks in `$BST_ENV/Hooking` and `Hooking/` next to the suite/bundle, or set `HOOK_DIR`
+  to skip the search.
+- **Bundle (optional):** `./make-bundle.sh` packs `setup-env.sh`, the runner, `lib/` and
+  `cases/` into one `bst-tools.sh`, for someone who only needs to run it. Commands:
+  `./bst-tools.sh setup-env`, `./bst-tools.sh check`, `./bst-tools.sh`; its `bst-env/` lives
+  beside the bundle. It is not secret: anyone holding the file can unpack it.
 
 ## 2. Understanding
 
@@ -53,8 +58,9 @@ here is used outside that scope.
 
 ### 2.2 How a run flows
 
-1. **Intro + preflight.** Prints a dependency report and offers to install what's missing
-   (the uiautomator2 venv, the iOS tooling).
+1. **Intro + preflight.** Prints a dependency report from the isolated `bst-env/` (created by
+   `setup-env.sh`), flags missing tools or a stale/moved venv, and offers to install only
+   optional pieces (uiautomator2 if absent, iOS libimobiledevice when an iPhone is on USB).
 2. **Device → platform.** Nothing is asked that can be observed.
    - `adb` only sees Android, so an attached Android device settles the platform.
    - iOS is looked for only when no Android device is attached.
@@ -79,11 +85,13 @@ here is used outside that scope.
 
 | Path | Responsibility |
 |---|---|
+| `setup-env.sh` | Isolated host env in one folder: `bst-env/venv` + optional fetched adb; `check` reports host and attached-device readiness read-only; `run` delegates to the runner |
 | `run-scenarios.sh` | The interactive runner |
-| `make-bundle.sh` | Packs everything into the self-extracting `bst-tools.sh` |
-| `lib/base.sh` | Paths, menu parsing, number validation, and the shared timing (`nap`, `DELAY_SCALE`, `NAP_*`, `TAP_RETRIES`) |
+| `make-bundle.sh` | Packs everything into the self-extracting `bst-tools.sh` (`setup-env` / `check` / interactive run) |
+| `bst-env/` | Gitignored machine-local env (`venv/`, optional `platform-tools/`, optional `Hooking/`) |
+| `lib/base.sh` | Paths (`BST_ENV`, `FRIDAENV` resolved into `bst-env/venv`, PATH prepend), menu parsing, number validation, and the shared timing (`nap`, `DELAY_SCALE`, `NAP_*`, `TAP_RETRIES`) |
 | `lib/devices.sh` | Device and platform detection |
-| `lib/preflight.sh` | The dependency report |
+| `lib/preflight.sh` | The dependency report (reads the isolated env, flags stale venv/activate paths) |
 | `lib/android/common.sh` | adb wrappers, the UI layer (`ui_dump`, `ui_find`, `ui_tap*`), the Magisk CLI/files state engine, module auto-install, the evidence wrappers and demo tour |
 | `lib/android/mtmanager.sh` | MT Manager helpers (cases 4, 5, 7, 8) |
 | `lib/android/device-ready.sh` | Keyguard / PIN |
@@ -165,6 +173,7 @@ nothing in `lib/ios` knows about adb.
 | **iOS case 3: palera1n + Shadow** | **Todo** | Confirm frida-server runs on palera1n; decide what to set vs. verify, same as case 1 |
 | **iOS case 6: Hook** | **Todo** | • Mirror Android case 4: `HOOK_DIR`, `MODE` spawn/attach, and replaying the hook without restarting the server<br>• Caveat: after frida detaches, the app can crash on its next ObjC exception. That crash comes from frida, **not from RASP**, so kill the app and relaunch it cleanly before reading a verdict. |
 | **Evidence bundles for Android** | **Done (live-validated home-to-launch flow on Case 5).** All Android cases 1–8 write opt-in `RECORD=1` bundles: screenrecord starts from the home screen before the target is opened by package name (`monkey -p`), so home, splash and any startup crash are captured (no foreground wait/guard); held to `EVIDENCE_MIN_SECONDS` (≥10s) and `EVIDENCE_POST_LAUNCH_SECONDS` (≥8s via `launch-mark`) + checkpoint screenshots. A static screen can produce a 0-duration MP4, so periodic `screencap` frames are captured during recording and `_ensure_video()` rebuilds the video with host `ffmpeg` when the MP4 is shorter than `EVIDENCE_MIN_SECONDS` (recorded in `meta["video_fallback"]`/report; warns and keeps original if `ffmpeg` missing). Includes logcat/snapshots, structured root & module setup (`root_state.{json,txt}`, expected vs observed for cases 1–3), case setup, auto-granted runtime permissions with raw proof (`permissions_after_dumpsys.txt`, `appops_after.txt`), meta/report/SHA. Secure/`FLAG_SECURE` mode was removed (devices are already bypassed). Harness-installed packages are uninstalled only after all selected scenarios finish (`KEEP_INSTALLED=1` opts out). | • Remaining optional: KernelSU Next module install, restore baseline after session, iOS capture (QuickTime/USB/ffmpeg)<br>• Live-validate home-to-launch evidence on other cases (1–4, 6–8)<br>• Keep opt-in and print `evidence: on`, since recording itself can be detected |
+| Isolated host environment (`bst-env/`) + setup/check commands | **Done.** `setup-env.sh` builds `bst-env/venv` (frida, frida-tools, uiautomator2, android-unpinner incl. aapt2), fetches platform-tools when adb is absent, and `check` reports host + attached-device readiness (MT Manager, root manager, target apps, module zips, frida-server match, virtual apps, emulator/AVD) without mutating the device. Bundle exposes `setup-env` / `check` with `bst-env/` beside the bundle. | Live-validate `check` on a freshly wiped device when available; keep KernelSU note honest |
 | Which device runs which jailbreak | Open | Probably one phone per jailbreak: Dopamine is the current test iPhone (iOS 16.0), and palera1n only runs on checkm8 devices (A11 or older) |
 | `lib/base.sh:56`: `clean_path` drops every backslash | Known shortcut | Fix only if a path with a real backslash ever shows up |
 | `lib/ios/js/uitree.js:534`: the window list scans the heap on every call | Known shortcut | If dumps get slow on a big app, only scan when the app's own window list looks empty |
@@ -179,6 +188,10 @@ nothing in `lib/ios` knows about adb.
 | Cases 1–3 stop with "module not found" | Your Magisk build uses a different module id/title | Set `MOD_ZNEXT` / `MOD_LSPOSED` (id or title). Built-in aliases cover Zygisk Next and LSPosed/Vector |
 | Magisk state is read wrong, or results are flaky | Settles too short for this device | Set `DELAY_SCALE=2` and leave `NAP_MAX` unset |
 | "No third-party package matches" | Wrong `TARGET_PREFIX`, or the app isn't installed | Check the prefix; install the app first |
+| frida/android-unpinner missing, or a moved venv reports "will not run"/STALE | `bst-env/` not created yet, or copied/moved from another machine | Run `./setup-env.sh` (`./bst-tools.sh setup-env` for the bundle). Do not move or `--clear` a venv; rebuild it if moved. |
+| `check` shows a root manager other than Magisk (KernelSU/APatch) | Cases 1–3 use Magisk CLI/files and require Magisk | Use a Magisk-family device for cases 1–3, or extend the state engine |
+| Cases 1–3 stop as `UNKNOWN` for a missing module | Required Zygisk Next / LSPosed absent and no matching `.zip` in `modules/` | Drop the module `.zip` in `modules/` (see `check` count) and rerun |
+| `check` warns frida-server mismatch | `/data/local/tmp` has no `frida-server-<env frida version>-android-<abi>` | Push the matching frida-server build (the expected filename is printed) |
 | iOS prints `verify: UNAVAILABLE` | No libimobiledevice, or devicectl on iOS < 17 | `brew install libimobiledevice ideviceinstaller` |
 | iOS case 5: "the picker's folder has no .dylib" | The dylib isn't in the folder the picker opens | Put it there and run again |
 | Buttons not found on some device | The device isn't in English | Switch the device language to English |

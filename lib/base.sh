@@ -11,13 +11,13 @@ BST_BASE_SOURCED=1
 # --- where things are ---------------------------------------------------------
 # One definition of the tree, instead of four spellings of "$dir/../..":
 #   $BST_ROOT/Automation/      this suite (run-scenarios.sh, lib/, cases/)
-#   $BST_ROOT/fridaenv/        the author's venv — frida, android-unpinner, aapt2
-# A colleague running the generated bundle has no fridaenv at all; every lookup that
-# uses it is already written to fall back to PATH, so an absent sibling is not an error.
+#   $BST_ROOT/fridaenv/        legacy author venv — still recognised when present
+#   $BST_ENV/                  isolated env made by ./setup-env.sh (venv/, platform-tools/)
+# A colleague running the generated bundle has no legacy fridaenv; every lookup that
+# uses it falls back to PATH, so an absent sibling is not an error.
 BST_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"          # .../Automation/lib
 BST_AUTOMATION="$(cd "$BST_LIB/.." && pwd)"                      # .../Automation
 BST_ROOT="${BST_ROOT:-$(cd "$BST_AUTOMATION/.." && pwd)}"        # parent, holds fridaenv/
-FRIDAENV="${FRIDAENV:-$BST_ROOT/fridaenv}"
 export BST_ROOT
 
 # --- menu selection -----------------------------------------------------------
@@ -59,6 +59,25 @@ clean_path() {
   case "$s" in "~") s="$HOME" ;; "~/"*) s="$HOME/${s#\~/}" ;; esac
   printf '%s' "$s"
 }
+
+# Isolated host environment (setup-env.sh). One directory, gitignored: bst-env/ in the
+# repo (or beside bst-tools.sh, via BST_LAUNCH_DIR, in the bundle). Override with BST_ENV.
+BST_ENV="$(clean_path "${BST_ENV:-${BST_LAUNCH_DIR:-$BST_AUTOMATION}/bst-env}")"
+if [ -z "${FRIDAENV:-}" ]; then
+  if [ -f "$BST_ENV/venv/bin/activate" ] || [ ! -d "$BST_ROOT/fridaenv" ]; then
+    FRIDAENV="$BST_ENV/venv"
+  else
+    FRIDAENV="$BST_ROOT/fridaenv"
+  fi
+fi
+# Make the isolated tools work without activating anything: frida, android-unpinner
+# (and its aapt2), uiautomator2's python, and a fetched adb when the host had none.
+for _bst_d in "$BST_ENV/venv/bin" "$BST_ENV/platform-tools/platform-tools"; do
+  [ -d "$_bst_d" ] || continue
+  case ":$PATH:" in *":$_bst_d:"*) : ;; *) PATH="$_bst_d:$PATH" ;; esac
+done
+unset _bst_d
+export PATH BST_ENV FRIDAENV
 
 # Local folder of Magisk module .zip files used to auto-install a missing module
 # (cases 1-3). One folder, one .zip per module; matched by module id/name from

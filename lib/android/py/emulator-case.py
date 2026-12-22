@@ -134,9 +134,15 @@ def find_aapt():
     except Exception:
         packaged = None
     bundled = BST_ROOT / f"fridaenv/android-unpinner/android_unpinner/vendor/build_tools/{platform}/aapt2"
+    automation = LIB.parents[1]                    # .../Automation (here: the repo root)
+    env_dir = Path(os.environ.get("BST_ENV") or automation / "bst-env")
+    env_aapt = sorted(
+        env_dir.glob(f"venv/lib/python*/site-packages/android_unpinner/vendor/build_tools/{platform}/aapt2"),
+        reverse=True,
+    )
     sdk = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
                or Path.home() / "Library/Android/sdk")
-    candidates = ([override] if override else [shutil.which("aapt2"), packaged, str(bundled),
+    candidates = ([override] if override else [shutil.which("aapt2"), packaged, *map(str, env_aapt), str(bundled),
                   *[str(p) for p in sorted((sdk / "build-tools").glob("*/aapt2"), reverse=True)]])
     for path in candidates:
         if path and os.access(path, os.X_OK):

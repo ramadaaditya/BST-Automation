@@ -64,35 +64,37 @@ intro() {
               after every selected scenario and reopen loop has finished.
               KEEP_INSTALLED=1 keeps them on the device.
 
-  Recommended layout — keep this suite next to android-unpinner and your
-  frida hooks, and both are found without configuring anything.
+  Quick start — isolated host env in ./bst-env (gitignored):
 
-  Working from the repo:
+    ./setup-env.sh          create bst-env/venv + Python tools; fetch adb if missing
+    ./setup-env.sh check    host env + attached device readiness
+    ./run-scenarios.sh      run a scenario (this script)
 
-    BST/
-    ├── Automation/                this suite
-    │   ├── run-scenarios.sh       <- you are here
-    │   ├── cases/android/         the 8 Android scenarios
-    │   ├── cases/ios/             the 2 iOS scenarios
-    │   ├── lib/                   base.sh, devices.sh, preflight.sh — shared
-    │   │   ├── android/           adb + uiautomator layer, and its python
-    │   │   └── ios/               libimobiledevice + frida layer, its python and js
-    │   ├── extracted/             APKs pulled or patched by cases 5, 7, 8
-    │   ├── recordings/            RECORD=1 evidence bundles, named by package + case
-    │   └── modules/               local module .zip files for cases 1–3 auto-install
-    └── fridaenv/                  python venv, sibling of Automation/
-        ├── bin/android-unpinner   case 5 — also supplies aapt2
-        └── Hooking/               your .js frida hooks — case 4
+  Layout:
+
+    BST-Automation/            this suite (repo root; Automation/ in older trees)
+    ├── run-scenarios.sh       <- you are here
+    ├── setup-env.sh           isolated env bootstrap and device check
+    ├── cases/android/         the 8 Android scenarios
+    ├── cases/ios/             the 2 iOS scenarios
+    ├── lib/                   base.sh, devices.sh, preflight.sh — shared
+    │   ├── android/           adb + uiautomator layer, and its python
+    │   └── ios/               libimobiledevice + frida layer, its python and js
+    ├── extracted/             APKs pulled or patched by cases 5, 7, 8
+    ├── recordings/            RECORD=1 evidence bundles, named by package + case
+    ├── modules/               local module .zip files for cases 1–3 auto-install
+    └── bst-env/               isolated venv (frida, uiautomator2, android-unpinner)
+        └── Hooking/           optional .js frida hooks for case 4
 
   Or running the handover bundle, which unpacks itself into a temp dir:
 
     your-work-folder/
-    ├── bst-tools.sh               the bundle
-    ├── bst-extracted/             APKs pulled or patched by cases 5, 7, 8
-    ├── bst-recordings/            RECORD=1 evidence bundles, named by package + case
-    ├── bst-modules/               local module .zip files for cases 1–3 auto-install
-    ├── android-unpinner/          or anywhere on PATH
-    └── Hooking/                   any folder of .js hooks beside the bundle
+    ├── bst-tools.sh           the bundle
+    ├── bst-env/               run "./bst-tools.sh setup-env" to create it here
+    ├── bst-extracted/         APKs pulled or patched by cases 5, 7, 8
+    ├── bst-recordings/        RECORD=1 evidence bundles, named by package + case
+    ├── bst-modules/           local module .zip files for cases 1–3 auto-install
+    └── Hooking/               any folder of .js hooks beside the bundle
 
 BANNER
 }

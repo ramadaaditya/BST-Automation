@@ -2,17 +2,19 @@
 # preflight.sh — confirm this Mac has what the scenarios need, and set up the one
 # dependency we can install ourselves (uiautomator2, which makes UI dumps ~8x faster).
 #
-# Everything else is expected on PATH: adb + python3 (all cases), frida (case 4),
-# android-unpinner (case 5), emulator (case 8). aapt2 (cases 7/8) ships inside the
-# android-unpinner package, so installing that covers it.
+# setup-env.sh creates the isolated $BST_ENV/venv with frida/uiautomator2/android-unpinner
+# and, when needed, fetches adb into $BST_ENV/platform-tools. adb + python3 are the only
+# host tools every Android case needs on PATH; frida (case 4) and android-unpinner
+# (case 5, also supplies aapt2) come from that venv, or PATH/legacy fridaenv. The Android
+# emulator + AVD (case 8) and optional ffmpeg remain host tools.
 #
 #   env: SKIP_PREFLIGHT=1  skip these checks entirely
 #        ASSUME_YES=1      install uiautomator2 without asking
-#        BST_VENV=<dir>    where to put the private venv (default ~/.bst-tools/venv)
+#        BST_VENV=<dir>    where to put the private venv (default $BST_ENV/venv)
 #        U2_PY=<python>    use this python for uiautomator2 and skip the search
 
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/base.sh"   # BST_ROOT, FRIDAENV
-BST_VENV="${BST_VENV:-$HOME/.bst-tools/venv}"
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/base.sh"   # BST_ROOT, BST_ENV, FRIDAENV
+BST_VENV="${BST_VENV:-$BST_ENV/venv}"
 
 _pf_have() { command -v "$1" >/dev/null 2>&1; }
 _pf_row()  { printf "  %-17s %s\n" "$1" "$2"; }
@@ -24,7 +26,7 @@ _pf_row()  { printf "  %-17s %s\n" "$1" "$2"; }
 _PF_BROKEN=0
 _pf_runs() { "$1" --version >/dev/null 2>&1 || "$1" --help >/dev/null 2>&1; }
 
-# frida / android-unpinner may live on PATH or inside a local fridaenv venv.
+# frida / android-unpinner may live on PATH or inside the isolated/beside-Automation venv.
 _pf_tool() {
   local t="$1" venv="$FRIDAENV/bin/$1"
   if command -v "$t" >/dev/null 2>&1; then
@@ -32,7 +34,7 @@ _pf_tool() {
     _PF_BROKEN=1; echo "BROKEN — on PATH but will not run"; return 0
   fi
   if [ -x "$venv" ]; then
-    if _pf_runs "$venv"; then echo "ok (fridaenv venv)"; return 0; fi
+    if _pf_runs "$venv"; then echo "ok ($venv)"; return 0; fi
     _PF_BROKEN=1; echo "BROKEN — present but will not run: $venv"; return 0
   fi
   return 1
@@ -148,16 +150,18 @@ _pf_modules() {
 
 _pf_venv() {
   local act="$FRIDAENV/bin/activate"
-  [ -f "$act" ] || return 0                     # no venv beside Automation/: nothing to check
-  if grep -Fq "VIRTUAL_ENV='$FRIDAENV'" "$act"; then
-    _pf_row "fridaenv venv" "ok ($FRIDAENV)"
+  [ -f "$act" ] || return 0                     # no venv yet: setup-env.sh creates it
+  # Older venv writes VIRTUAL_ENV='<path>'; Python 3.13+ writes `export VIRTUAL_ENV=<path>`.
+  if grep -Fq "VIRTUAL_ENV='$FRIDAENV'" "$act" || grep -Fq "export VIRTUAL_ENV=$FRIDAENV" "$act"; then
+    _pf_row "python venv" "ok ($FRIDAENV)"
     return 0
   fi
   _PF_BROKEN=1
-  _pf_row "fridaenv venv" "STALE — bin/activate points elsewhere"
-  echo "    the venv was moved; its scripts still name the old path. Repair with:" >&2
-  echo "      $FRIDAENV/bin/python3 -m pip install --force-reinstall --no-deps frida frida-tools" >&2
-  echo "      and rewrite the old path in $FRIDAENV/bin/activate*" >&2
+  _pf_row "python venv" "STALE — bin/activate points elsewhere: $FRIDAENV"
+  echo "    the venv was moved; its scripts still name the old path." >&2
+  echo "    rebuild the isolated env with ./setup-env.sh (or ./bst-tools.sh setup-env), or" >&2
+  echo "    repair in place: $FRIDAENV/bin/python3 -m pip install --force-reinstall --no-deps frida frida-tools" >&2
+  echo "    and rewrite the old path in $FRIDAENV/bin/activate*" >&2
   echo "    do NOT run 'venv --clear' — it deletes everything else in that folder." >&2
 }
 
@@ -209,13 +213,13 @@ preflight() {
   _pf_have python3 && _pf_row "python3" "ok" \
     || { _pf_row "python3" "MISSING — required by every case"; missing=1; }
   _pf_have adb && _pf_row "adb" "ok" \
-    || _pf_row "adb" "missing — the Android cases cannot run (iOS is unaffected)"
+    || _pf_row "adb" "missing — the Android cases cannot run (run ./setup-env.sh to fetch platform-tools; iOS is unaffected)"
   # _pf_tool runs inside "$( )", so a flag it sets dies with that subshell — the BROKEN
   # verdict has to travel back in the string itself.
   local w
-  w="$(_pf_tool frida)"            && _pf_row "frida" "$w"            || _pf_row "frida" "missing — case 4 only"
+  w="$(_pf_tool frida)"            && _pf_row "frida" "$w"            || _pf_row "frida" "missing — case 4 only (run ./setup-env.sh)"
   case "$w" in BROKEN*) _PF_BROKEN=1 ;; esac
-  w="$(_pf_tool android-unpinner)" && _pf_row "android-unpinner" "$w" || _pf_row "android-unpinner" "missing — case 5 only (also provides aapt2)"
+  w="$(_pf_tool android-unpinner)" && _pf_row "android-unpinner" "$w" || _pf_row "android-unpinner" "missing — case 5 only (also provides aapt2; run ./setup-env.sh)"
   case "$w" in BROKEN*) _PF_BROKEN=1 ;; esac
   _pf_have emulator         && _pf_row "emulator" "ok"         || _pf_row "emulator" "missing — case 8 only"
   _pf_uiautomator2
